@@ -20,8 +20,11 @@ find_package(Torch REQUIRED)
 run_python(TORCH_VERSION
   "import torch; print(torch.__version__)" "Failed to locate torch path")
 set(TORCH_REQUIRED_VERSION "2.13.0+cpu")
-if(NOT "${TORCH_VERSION}" VERSION_EQUAL "${TORCH_REQUIRED_VERSION}")
-  message(FATAL_ERROR "Expected PyTorch version ${TORCH_REQUIRED_VERSION}, but found ${TORCH_VERSION}")
+# CANN 9.1 deployments use torch_npu 2.12, whose torch is 2.12.0. Keep the
+# default 2.13 check for the released stack, but allow that earlier ABI.
+if(NOT "${TORCH_VERSION}" VERSION_EQUAL "${TORCH_REQUIRED_VERSION}"
+   AND NOT "${TORCH_VERSION}" VERSION_EQUAL "2.12.0")
+  message(FATAL_ERROR "Expected PyTorch version ${TORCH_REQUIRED_VERSION} (or 2.12.0 for CANN 9.1), but found ${TORCH_VERSION}")
 endif()
 
 set(RUN_MODE "npu" CACHE STRING "cpu/sim/npu")
