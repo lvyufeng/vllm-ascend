@@ -17,7 +17,7 @@ from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefi
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 
 from .gdp_metadata import NanoGDPBackend
-from .ops import batch_causal_conv, gdp_decode, write_decode_states
+from .ops import batch_causal_conv, gdp_decode, read_decode_states, write_decode_states
 
 
 class NanoGDP(MistralGDPAttention):
@@ -116,8 +116,11 @@ class NanoGDP(MistralGDPAttention):
 
         conv_cache, weight = self._conv_state_and_weight()
         state_cache = self.kv_cache[1]
-        history = conv_cache.index_select(0, slots)
-        state = state_cache.index_select(0, slots)
+        if metadata.num_prefills:
+            history = conv_cache.index_select(0, slots)
+            state = state_cache.index_select(0, slots)
+        else:
+            history, state = read_decode_states(conv_cache, state_cache, slots, offsets)
         # Recycled slots can contain a previous request, even for one-token prompts.
         fresh = positions.index_select(0, offsets[:-1].long()) == 0
         history.masked_fill_(fresh[:, None, None], 0)
@@ -143,11 +146,8 @@ class NanoGDP(MistralGDPAttention):
                 prefill.step_offsets,
                 prefill.step_chunks,
             )
-        # Use the same masked stores during graph warmup, which runs in eager mode.
-        if (
-            not metadata.num_prefills
-            and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-        ):
+        # Decode-only steps take the masked row stores in eager and graph mode.
+        if not metadata.num_prefills:
             write_decode_states(conv_cache, state_cache, history, state, slots, offsets)
         else:
             conv_cache.index_copy_(0, slots, history)

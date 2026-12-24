@@ -22,6 +22,22 @@ from vllm_ascend.models.mistral5.ops import (
 )
 
 
+def _cpu_copy_conv_state(cache, packed, cache_indices, query_start_loc, packed_indices, *, write_back):
+    active = (cache_indices >= 0) & (cache_indices < cache.shape[0])
+    active = active & (query_start_loc[1:] > query_start_loc[:-1])
+    rows = torch.nonzero(active, as_tuple=False).flatten()
+    if write_back:
+        cache[cache_indices[rows]] = packed[rows]
+        return
+    packed.zero_()
+    packed[rows] = cache[cache_indices[rows]]
+    packed_indices.copy_(
+        torch.where(active, torch.arange(cache_indices.numel(), device=packed_indices.device), cache_indices.numel()).to(
+            packed_indices.dtype
+        )
+    )
+
+
 class TestMistral5Nano(unittest.TestCase):
     def _import_nano(self, module):
         if "Mistral5ForCausalLM" not in ModelRegistry.get_supported_archs():
@@ -156,6 +172,7 @@ class TestMistral5Nano(unittest.TestCase):
 
     def test_gdp_prefill_hands_off_both_caches_to_decode(self):
         attention = self._import_nano("attention")
+        ops = self._import_nano("ops")
 
         def chunk_reference(q, k, v, g, beta, *, initial_state, cu_seqlens, **kwargs):
             self.assertEqual(cu_seqlens.tolist(), [0, 66])
@@ -209,9 +226,12 @@ class TestMistral5Nano(unittest.TestCase):
             layer._metadata = lambda: meta
             return attention.NanoGDP.forward(layer, torch.arange(start, end), hidden[start:end])
 
-        with patch.object(attention, "chunk_gated_delta_rule", chunk_reference):
+        with (
+            patch.object(attention, "chunk_gated_delta_rule", chunk_reference),
+            patch.object(ops, "copy_conv_state", _cpu_copy_conv_state),
+        ):
             chunked = torch.cat((run(0, 22, 0), run(22, 23, 0)))
-        tokenwise = torch.cat([run(i, i + 1, 1) for i in range(23)])
+            tokenwise = torch.cat([run(i, i + 1, 1) for i in range(23)])
         torch.testing.assert_close(chunked, tokenwise)
         torch.testing.assert_close((conv[0], state[0]), (conv[1], state[1]))
 

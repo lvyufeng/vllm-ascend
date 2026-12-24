@@ -70,6 +70,38 @@ def write_decode_states(conv_cache, state_cache, history, state, slots, offsets)
     )
 
 
+def read_decode_states(conv_cache, state_cache, slots, offsets):
+    """Pack decode-only request rows without strided index_select/index_copy_.
+
+    ``index_select(0, slots)`` on the paged Mamba state cache expands to an
+    ``AsStrided`` kernel that copies far more than the active rows, and the
+    matching ``index_copy_`` writeback even falls back to AI CPU on Ascend.
+    Reuse the row-strided pack kernel instead, mirroring write_decode_states.
+    """
+    requests = slots.numel()
+    if requests == 0:
+        return (
+            conv_cache.new_empty((0, conv_cache.size(1), conv_cache.size(2))),
+            state_cache.new_empty((0, *state_cache.shape[1:])),
+        )
+    conv_cache_t = conv_cache.transpose(1, 2)
+    packed_conv = torch.empty(
+        (requests, conv_cache_t.size(1), conv_cache_t.size(2)),
+        dtype=conv_cache.dtype,
+        device=conv_cache.device,
+    )
+    state_cache_view = state_cache.view(*state_cache.shape[:2], -1)
+    packed_state = torch.empty(
+        (requests, state_cache_view.size(1), state_cache_view.size(2)),
+        dtype=state_cache.dtype,
+        device=state_cache.device,
+    )
+    packed_indices = torch.empty(requests, dtype=torch.int32, device=slots.device)
+    copy_conv_state(conv_cache_t, packed_conv, slots, offsets, packed_indices, write_back=False)
+    copy_conv_state(state_cache_view, packed_state, slots, offsets, packed_indices, write_back=False)
+    return packed_conv.transpose(1, 2), packed_state.view(requests, *state_cache.shape[1:])
+
+
 def copy_expert_shard(tensor, projection, rank, tp_size):
     """Keep only this rank's packed rows (W1) or MX groups (W2)."""
     if projection not in ("w1", "w2"):
