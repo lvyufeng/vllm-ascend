@@ -186,9 +186,9 @@ class TestMistral5Nano(unittest.TestCase):
                 outputs.append((q[:, i, :, None, :] @ state).squeeze(-2) / 2**0.5)
             return torch.stack(outputs, dim=1).float(), state.float()
 
-        # The two slots begin dirty. The unequal K/V dimensions expose state layout errors.
+        # The two non-null slots begin dirty. The unequal K/V dimensions expose state layout errors.
         hidden = torch.randn(23, 11, generator=torch.Generator().manual_seed(21))
-        conv, state = torch.ones(2, 11, 1), torch.ones(2, 1, 1, 2)
+        conv, state = torch.ones(3, 11, 1), torch.ones(3, 1, 1, 2)
         weight = torch.tensor([[0.2, 0.5]]).expand(11, 2)
         prefill = SimpleNamespace(
             chunk=SimpleNamespace(cu_seqlens_host=(0, 22)), step_offsets=torch.tensor([0, 66]), step_chunks=None
@@ -230,10 +230,10 @@ class TestMistral5Nano(unittest.TestCase):
             patch.object(attention, "chunk_gated_delta_rule", chunk_reference),
             patch.object(ops, "copy_conv_state", _cpu_copy_conv_state),
         ):
-            chunked = torch.cat((run(0, 22, 0), run(22, 23, 0)))
-            tokenwise = torch.cat([run(i, i + 1, 1) for i in range(23)])
+            chunked = torch.cat((run(0, 22, 1), run(22, 23, 1)))
+            tokenwise = torch.cat([run(i, i + 1, 2) for i in range(23)])
         torch.testing.assert_close(chunked, tokenwise)
-        torch.testing.assert_close((conv[0], state[0]), (conv[1], state[1]))
+        torch.testing.assert_close((conv[1], state[1]), (conv[2], state[2]))
 
     def test_decode_writeback_skips_null_and_empty_rows(self):
         def copy_rows(cache, packed, indices, starts, packed_indices, *, write_back):

@@ -3,7 +3,6 @@ from itertools import accumulate
 
 import torch
 from torch import nn
-from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
