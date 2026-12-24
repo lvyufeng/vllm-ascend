@@ -259,6 +259,8 @@ def dequantize_expert_shard(weight, scale):
 def route_tokens(x, ids, num_experts):
     """Sort token/expert pairs into contiguous groups for both grouped matmuls."""
     top_k = ids.size(1)
+    if x.size(0) == 1 and x.device.type == "npu" and ids.device.type == "npu":
+        return _route_single_token(x, ids, num_experts, top_k)
     # Upstream marks padding with -1 and zero routing weights. Give those
     # rows a valid group so that the scatter and inverse permutation stay total.
     ids = ids.flatten().long().clamp_min(0)
@@ -268,7 +270,99 @@ def route_tokens(x, ids, num_experts):
     return x.index_select(0, order // top_k), order, counts.cumsum(0, dtype=torch.int64)
 
 
+@triton.jit
+def _route_single_token_kernel(
+    ids_ptr,
+    order_ptr,
+    ends_ptr,
+    TOPK: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    K_BLOCK: tl.constexpr,
+    E_BLOCK: tl.constexpr,
+):
+    offs_k = tl.arange(0, K_BLOCK)
+    mask_k = offs_k < TOPK
+    ids = tl.load(ids_ptr + offs_k, mask=mask_k, other=0).to(tl.int32)
+    ids = tl.maximum(ids, 0)
+    rank = tl.zeros([K_BLOCK], dtype=tl.int32)
+    for j in tl.static_range(TOPK):
+        other = tl.load(ids_ptr + j).to(tl.int32)
+        other = tl.maximum(other, 0)
+        rank += (((other < ids) | ((other == ids) & (j < offs_k))) & mask_k).to(tl.int32)
+    for pos in tl.static_range(TOPK):
+        value = tl.sum(tl.where(mask_k & (rank == pos), offs_k, 0), axis=0)
+        tl.store(order_ptr + pos, value.to(tl.int64))
+    offs_e = tl.arange(0, E_BLOCK)
+    counts = tl.zeros([E_BLOCK], dtype=tl.int32)
+    for j in tl.static_range(TOPK):
+        other = tl.load(ids_ptr + j).to(tl.int32)
+        other = tl.maximum(other, 0)
+        counts += (offs_e == other).to(tl.int32)
+    ends = tl.cumsum(counts, axis=0)
+    tl.store(ends_ptr + offs_e, ends.to(tl.int64), mask=offs_e < NUM_EXPERTS)
+
+
+def _route_single_token(x, ids, num_experts, top_k):
+    ids = ids.reshape(-1).contiguous()
+    order = torch.empty(top_k, dtype=torch.int64, device=x.device)
+    ends = torch.empty(num_experts, dtype=torch.int64, device=x.device)
+    k_block = max(triton.next_power_of_2(top_k), 2)
+    e_block = triton.next_power_of_2(num_experts)
+    _route_single_token_kernel[(1,)](
+        ids,
+        order,
+        ends,
+        TOPK=top_k,
+        NUM_EXPERTS=num_experts,
+        K_BLOCK=k_block,
+        E_BLOCK=e_block,
+    )
+    return x.expand(top_k, -1).contiguous(), order, ends
+
+
 def combine_tokens(output, order, scores):
+    if (
+        scores.size(0) == 1
+        and output.device.type == "npu"
+        and output.stride(-1) == 1
+        and output.stride(0) == output.size(1)
+        and scores.is_contiguous()
+        and order.is_contiguous()
+    ):
+        hidden = output.size(1)
+        result = torch.empty((1, hidden), dtype=output.dtype, device=output.device)
+        block = min(triton.next_power_of_2(hidden), 1024)
+        _combine_single_token_kernel[(triton.cdiv(hidden, block),)](
+            output,
+            order,
+            scores,
+            result,
+            HIDDEN=hidden,
+            TOPK=scores.size(1),
+            BLOCK=block,
+        )
+        return result
     restored = torch.empty_like(output).index_copy_(0, order, output)
     weighted = restored.view(*scores.shape, -1).float() * scores.unsqueeze(-1)
     return weighted.sum(1).to(output.dtype)
+
+
+@triton.jit
+def _combine_single_token_kernel(
+    output_ptr,
+    order_ptr,
+    scores_ptr,
+    result_ptr,
+    HIDDEN: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < HIDDEN
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    for k in tl.static_range(TOPK):
+        pair = tl.load(order_ptr + k).to(tl.int32)
+        weight = tl.load(scores_ptr + pair).to(tl.float32)
+        value = tl.load(output_ptr + k * HIDDEN + offs, mask=mask, other=0.0).to(tl.float32)
+        acc += value * weight
+    tl.store(result_ptr + offs, acc.to(result_ptr.dtype.element_ty), mask=mask)

@@ -334,6 +334,28 @@ class TestMistral5Nano(unittest.TestCase):
         expected = x * (scores * gains[ids]).sum(1, keepdim=True)
         torch.testing.assert_close(combine_tokens(result, order, scores), expected)
 
+    def test_single_token_routing_matches_reference(self):
+        if not hasattr(torch, "npu") or not torch.npu.is_available():
+            self.skipTest("requires an Ascend NPU")
+        ops = self._import_nano("ops")
+        ids = torch.tensor([[3, 1, 7, 0, 9, 4, 11, 2, 8, 5]], dtype=torch.int32, device="npu")
+        x = torch.randn(1, 64, dtype=torch.bfloat16, device="npu")
+        grouped, order, ends = ops.route_tokens(x, ids, 512)
+        flat = ids.flatten().long()
+        expected_order = flat.argsort()
+        expected_ends = torch.zeros(512, dtype=torch.int64, device="npu")
+        expected_ends.scatter_add_(0, flat, torch.ones_like(flat))
+        expected_ends = expected_ends.cumsum(0)
+        self.assertEqual(order.tolist(), expected_order.tolist())
+        self.assertEqual(ends.tolist(), expected_ends.tolist())
+        torch.testing.assert_close(grouped, x.expand(10, -1))
+        output = torch.randn(10, 64, dtype=torch.bfloat16, device="npu")
+        scores = torch.rand(1, 10, dtype=torch.float32, device="npu")
+        expected = (
+            torch.empty_like(output).index_copy_(0, order, output).view(1, 10, -1).float() * scores.unsqueeze(-1)
+        ).sum(1).to(output.dtype)
+        torch.testing.assert_close(ops.combine_tokens(output, order, scores), expected)
+
     def test_routed_experts_round_before_squaring(self):
         x = torch.linspace(-20, 20, 128).bfloat16()
         expected = (16.0 * torch.tanh(x.float() / 16.0)).bfloat16().relu().square()

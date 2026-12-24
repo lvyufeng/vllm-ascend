@@ -12,7 +12,7 @@ from vllm.models.mistral.mistral5.nvidia import model as mistral5  # type: ignor
 from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-found]
 
 from .attention import NanoGDP, NanoMQA
-from .moe import NanoExperts, NanoFFN
+from .moe import NanoExperts, NanoFFN, fuse_moe_allreduce
 from .ops import copy_expert_shard, dequantize_expert_shard
 from .wide_residual import install as install_wide_residual
 
@@ -40,6 +40,10 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
             patch.multiple(moe, FusedMoEFactory=NanoExperts, ClampedReLU2FeedForward=NanoFFN),
         ):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+        for module in self.modules():
+            if isinstance(module, moe.MistralLatentMoE) and module.shared_experts is not None:
+                fuse_moe_allreduce(module)
+
     def _init_moe_metadata(self):
         # TP-only grouped experts have no FusedMoE expert map or EPLB state.
         config = self.config

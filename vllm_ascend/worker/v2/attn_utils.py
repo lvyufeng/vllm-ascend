@@ -2064,6 +2064,14 @@ def _reshape_kv_cache_v2(
                     k_cache, v_cache = _reshape_combined_mla_kv_cache(
                         raw_cache, k_shape, v_shape, k_dtype, page_stride_bytes, num_blocks_per_kv_block
                     )
+                elif (
+                    page_stride_bytes == kv_cache_spec.page_size_bytes
+                    and num_blocks_per_kv_block == 1
+                    and _uses_contiguous_cache_components(group.backend, kv_cache_spec)
+                ):
+                    k_cache, v_cache = create_contiguous_cache_component_views(
+                        raw_cache, (k_shape, v_shape), (k_dtype, v_dtype)
+                    )
                 else:
                     k_cache, v_cache = _reshape_combined_attention_kv_cache(
                         raw_cache,

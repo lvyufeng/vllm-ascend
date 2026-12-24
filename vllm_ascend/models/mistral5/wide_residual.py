@@ -87,6 +87,7 @@ def _supported(streams: torch.Tensor, weights: list[torch.Tensor]) -> bool:
         and streams.ndim == 2
         and streams.dtype in (torch.bfloat16, torch.float16)
         and streams.stride(-1) == 1
+        and streams.stride(0) == streams.size(1)
         and streams.size(-1) % 3 == 0
         and all(w.device == streams.device and w.dtype in (torch.bfloat16, torch.float16) for w in weights)
     )
@@ -139,11 +140,11 @@ def _wide_write_read(streams, reads, connection, update, extra_update):
         out2 = out1
         read2_logit, weight2, eps2 = reads[0].readout.read_logit, reads[0].norm.weight, reads[0].norm.variance_epsilon
     if connection is not None:
-        dummy_update = update
+        dummy_update = update.contiguous()
         write_logit = connection.write_logit
         retention_logit = connection.retention_logit
         max_forget = connection.max_forget
-        extra = extra_update if extra_update is not None else update
+        extra = extra_update.contiguous() if extra_update is not None else dummy_update
     else:
         dummy_update = out1
         write_logit = reads[0].norm.weight
