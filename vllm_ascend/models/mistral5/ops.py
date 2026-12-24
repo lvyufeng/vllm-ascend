@@ -4,6 +4,7 @@
 import torch
 import torch.nn.functional as F
 from vllm.model_executor.layers.quantization.utils.mxfp4_utils import dequantize_mxfp4_e8m0
+from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
 from vllm_ascend.ops.triton.kda.conv_state import copy_conv_state
@@ -40,9 +41,8 @@ def batch_causal_conv(x, history, weight, num_decodes, prefill_offsets):
     return output
 
 
-def gdp_decode(q, k, v, log_decay, beta, state):
-    """One token per request. State is [requests, heads, value_dim, key_dim]."""
-
+def _gdp_decode_ref(q, k, v, log_decay, beta, state):
+    """Reference implementation used off NPU and for kernel validation."""
     def normalize(x):
         x = x.float()
         return x * torch.rsqrt(x.square().sum(-1, keepdim=True) + 1e-6)
@@ -55,6 +55,140 @@ def gdp_decode(q, k, v, log_decay, beta, state):
         state = state + error.unsqueeze(-1) * key.unsqueeze(-2)
     output = (state * normalize(q).unsqueeze(-2)).sum(-1) * (q.size(-1) ** -0.5)
     return output.to(q.dtype), state
+
+
+@triton.jit
+def _gdp_decode_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    g_ptr,
+    beta_ptr,
+    state_ptr,
+    out_ptr,
+    out_state_ptr,
+    stride_qr,
+    stride_qh,
+    stride_kr,
+    stride_kh,
+    stride_ks,
+    stride_vr,
+    stride_vh,
+    stride_vs,
+    stride_gr,
+    stride_gh,
+    stride_br,
+    stride_bh,
+    stride_bs,
+    stride_sr,
+    stride_sh,
+    stride_sv,
+    stride_osr,
+    stride_osh,
+    stride_osv,
+    stride_or,
+    stride_oh,
+    scale,
+    HEADS: tl.constexpr,
+    HOUSEHOLDER: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+):
+    num_v_tiles = tl.cdiv(V, BV)
+    pid = tl.program_id(0)
+    pid_v = pid % num_v_tiles
+    pid_rh = pid // num_v_tiles
+    r = pid_rh // HEADS
+    h = pid_rh % HEADS
+    offs_k = tl.arange(0, BK)
+    offs_v = pid_v * BV + tl.arange(0, BV)
+    mask_k = offs_k < K
+    mask_v = offs_v < V
+    mask_h = mask_v[:, None] & mask_k[None, :]
+
+    state_ptrs = state_ptr + r * stride_sr + h * stride_sh + offs_v[:, None] * stride_sv + offs_k[None, :]
+    g = tl.load(g_ptr + r * stride_gr + h * stride_gh).to(tl.float32)
+    b_h = tl.load(state_ptrs, mask=mask_h, other=0.0).to(tl.float32) * tl.exp(g)
+    k_ptrs = k_ptr + r * stride_kr + h * stride_kh + offs_k
+    v_ptrs = v_ptr + r * stride_vr + h * stride_vh + offs_v
+    beta_ptrs = beta_ptr + r * stride_br + h * stride_bh
+    for step in tl.static_range(HOUSEHOLDER):
+        b_k = tl.load(k_ptrs + step * stride_ks, mask=mask_k, other=0.0).to(tl.float32)
+        b_k = b_k * tl.rsqrt(tl.sum(b_k * b_k, axis=0) + 1e-6)
+        b_v = tl.load(v_ptrs + step * stride_vs, mask=mask_v, other=0.0).to(tl.float32)
+        b_beta = tl.load(beta_ptrs + step * stride_bs).to(tl.float32)
+        prediction = tl.sum(b_h * b_k[None, :], axis=1)
+        b_v = (b_v - prediction) * b_beta
+        b_h = b_h + b_v[:, None] * b_k[None, :]
+
+    b_q = tl.load(q_ptr + r * stride_qr + h * stride_qh + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+    b_q = b_q * tl.rsqrt(tl.sum(b_q * b_q, axis=0) + 1e-6)
+    b_o = tl.sum(b_h * b_q[None, :], axis=1) * scale
+    tl.store(out_ptr + r * stride_or + h * stride_oh + offs_v, b_o.to(out_ptr.dtype.element_ty), mask=mask_v)
+    ostate_ptrs = (
+        out_state_ptr + r * stride_osr + h * stride_osh + offs_v[:, None] * stride_osv + offs_k[None, :]
+    )
+    tl.store(ostate_ptrs, b_h.to(out_state_ptr.dtype.element_ty), mask=mask_h)
+
+
+def gdp_decode(q, k, v, log_decay, beta, state):
+    """One token per request. State is [requests, heads, value_dim, key_dim]."""
+    if q.device.type != "npu":
+        return _gdp_decode_ref(q, k, v, log_decay, beta, state)
+    q = q.contiguous() if q.stride(-1) != 1 else q
+    k = k.contiguous() if k.stride(-1) != 1 else k
+    v = v.contiguous() if v.stride(-1) != 1 else v
+    log_decay = log_decay.contiguous()
+    beta = beta.contiguous()
+    state = state.contiguous()
+    requests, heads, _, key_dim = q.size(0), q.size(1), k.size(2), q.size(-1)
+    value_dim = v.size(-1)
+    out = torch.empty((requests, heads, value_dim), dtype=q.dtype, device=q.device)
+    out_state = torch.empty_like(state)
+    BK = triton.next_power_of_2(key_dim)
+    BV = min(64, triton.next_power_of_2(value_dim))
+    grid = (requests * heads * triton.cdiv(value_dim, BV),)
+    _gdp_decode_kernel[grid](
+        q,
+        k,
+        v,
+        log_decay,
+        beta,
+        state,
+        out,
+        out_state,
+        q.stride(0),
+        q.stride(1),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        log_decay.stride(0),
+        log_decay.stride(1),
+        beta.stride(0),
+        beta.stride(1),
+        beta.stride(2),
+        state.stride(0),
+        state.stride(1),
+        state.stride(2),
+        out_state.stride(0),
+        out_state.stride(1),
+        out_state.stride(2),
+        out.stride(0),
+        out.stride(1),
+        key_dim**-0.5,
+        HEADS=heads,
+        HOUSEHOLDER=k.size(2),
+        K=key_dim,
+        V=value_dim,
+        BK=BK,
+        BV=BV,
+    )
+    return out, out_state
 
 
 def write_decode_states(conv_cache, state_cache, history, state, slots, offsets):

@@ -256,6 +256,23 @@ class TestMistral5Nano(unittest.TestCase):
             self.assertTrue((cache[[0, 3]] == -1).all())
         self.assertTrue((pages[:, 24:] == -1).all())
 
+    def test_gdp_decode_kernel_matches_reference(self):
+        if not hasattr(torch, "npu") or not torch.npu.is_available():
+            self.skipTest("requires an Ascend NPU")
+        ops = self._import_nano("ops")
+        generator = torch.Generator().manual_seed(123)
+        requests, heads, steps, key_dim, value_dim = 2, 3, 3, 128, 64
+        q = torch.randn(requests, heads, key_dim, generator=generator).to("npu").bfloat16()
+        k = torch.randn(requests, heads, steps, key_dim, generator=generator).to("npu").bfloat16()
+        v = torch.randn(requests, heads, steps, value_dim, generator=generator).to("npu").bfloat16()
+        log_decay = -torch.rand(requests, heads, generator=generator).to("npu").float()
+        beta = torch.rand(requests, heads, steps, generator=generator).to("npu")
+        state = torch.randn(requests, heads, value_dim, key_dim, generator=generator).to("npu").float()
+        expected_out, expected_state = ops._gdp_decode_ref(q, k, v, log_decay, beta, state.clone())
+        out, new_state = ops.gdp_decode(q, k, v, log_decay, beta, state)
+        torch.testing.assert_close(new_state, expected_state, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(out, expected_out, rtol=2e-2, atol=2e-2)
+
     def test_tp_experts_preserve_mx_groups_in_matmul_layout(self):
         buffer = torch.empty(8, 64, dtype=torch.uint8)
         scales = torch.arange(32, dtype=torch.uint8).view(8, 4) % 7 + 124
