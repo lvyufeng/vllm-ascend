@@ -49,6 +49,7 @@ def _patch_accelerator_memory() -> None:
     _install_wrapper("memory_allocated")
     _install_wrapper("max_memory_allocated")
     _install_wrapper("reset_peak_memory_stats")
+    _install_wrapper("empty_cache")
     _install_wrapper("get_memory_info", "mem_get_info")
 
 
