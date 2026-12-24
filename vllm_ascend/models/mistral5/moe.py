@@ -4,6 +4,7 @@ import torch_npu
 from torch import nn
 from vllm.distributed import get_tensor_model_parallel_world_size, tensor_model_parallel_all_reduce
 from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward  # type: ignore[import-not-found]
+from vllm.models.mistral.mistral5.nvidia.sp_residual import local_router_logits  # type: ignore[import-not-found]
 
 from .ops import combine_tokens, route_tokens, routed_clamped_relu2
 
@@ -38,6 +39,7 @@ class NanoExperts(nn.Module):
         self.route = custom_routing_function
         self.top_k = top_k
         self.limit = activation_clamped_relu2_limit
+        self.reduce_results = True
         width = intermediate_size // get_tensor_model_parallel_world_size()
         self.w1 = nn.Parameter(torch.empty(num_experts, hidden_size, width, dtype=torch.bfloat16), requires_grad=False)
         self.w2 = nn.Parameter(torch.empty(num_experts, width, hidden_size, dtype=torch.bfloat16), requires_grad=False)
@@ -54,4 +56,35 @@ class NanoExperts(nn.Module):
         output = torch_npu.npu_grouped_matmul(
             x=[activated], weight=[self.w2], group_list=ends, group_list_type=0, split_item=2, group_type=0
         )[0]
-        return tensor_model_parallel_all_reduce(combine_tokens(output, order, scores))
+        output = combine_tokens(output, order, scores)
+        if self.reduce_results:
+            output = tensor_model_parallel_all_reduce(output)
+        return output
+
+
+def fuse_moe_allreduce(module):
+    """Fold the shared and routed expert allreduces into a single one."""
+    if not module.shared_experts.w2.reduce_results:
+        return
+    module.shared_experts.w2.reduce_results = False
+    module.experts.reduce_results = False
+
+    def forward(self, ffn_input, router_input, down_proj_input, *, scatter=None, gather_routed=None):
+        if gather_routed is not None:
+            router_logits = local_router_logits(self.gate, router_input)
+            routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+            routed_input = gather_routed(routed_input)
+        else:
+            router_logits, _ = self.gate(router_input)
+            routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+        routed_output = self.experts(routed_input, router_logits)
+        if scatter is not None:
+            routed_output = scatter(routed_output)
+        routed_output = self.routed_expert_norm(routed_output)
+        routed_output, _ = self.routed_expert_up_proj(routed_output)
+        shared_output = self.shared_experts(ffn_input)
+        return tensor_model_parallel_all_reduce(routed_output + shared_output), None
+
+    from types import MethodType
+
+    module.forward = MethodType(forward, module)
