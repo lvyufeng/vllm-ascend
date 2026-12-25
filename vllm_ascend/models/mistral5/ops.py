@@ -12,8 +12,142 @@ from vllm_ascend.ops.triton.kda.conv_state import copy_conv_state
 
 def routed_clamped_relu2(x, limit):
     # Match vLLM's CLAMPED_RELU2_NO_MUL rounding point for routed experts.
+    if x.device.type == "npu" and x.is_contiguous():
+        out = torch.empty_like(x)
+        numel = x.numel()
+        block = 1024
+        _routed_relu2_kernel[(triton.cdiv(numel, block),)](
+            x, out, numel, limit, BLOCK=block
+        )
+        return out
     clamped = (limit * torch.tanh(x.float() / limit)).to(x.dtype)
     return F.relu(clamped).square()
+
+
+@triton.jit
+def _routed_relu2_kernel(x_ptr, out_ptr, numel, limit, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    t = x / limit
+    e = tl.exp(-2.0 * tl.abs(t))
+    th = (1.0 - e) / (1.0 + e)
+    th = tl.where(t >= 0.0, th, -th)
+    clamped = (limit * th).to(x_ptr.dtype.element_ty).to(tl.float32)
+    relu = tl.maximum(clamped, 0.0)
+    tl.store(out_ptr + offs, (relu * relu).to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def clamped_relu2_dense(x, limit):
+    """Clamped squared-ReLU for dense and shared FFNs (fp32 clamp, cast after)."""
+    if x.device.type == "npu" and x.is_contiguous():
+        out = torch.empty_like(x)
+        numel = x.numel()
+        block = 1024
+        _clamped_relu2_dense_kernel[(triton.cdiv(numel, block),)](
+            x, out, numel, limit, BLOCK=block
+        )
+        return out
+    clamped = limit * torch.tanh(x.float() / limit)
+    return F.relu(clamped).square().to(x.dtype)
+
+
+@triton.jit
+def _clamped_relu2_dense_kernel(x_ptr, out_ptr, numel, limit, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    t = x / limit
+    e = tl.exp(-2.0 * tl.abs(t))
+    th = (1.0 - e) / (1.0 + e)
+    th = tl.where(t >= 0.0, th, -th)
+    clamped = limit * th
+    relu = tl.maximum(clamped, 0.0)
+    tl.store(out_ptr + offs, (relu * relu).to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def gdp_gates(decay_beta, a_log, dt_bias, heads, householder, lower_bound):
+    """Fused GDP decay/beta projections from w_decay_beta output."""
+    tokens = decay_beta.size(0)
+    g = torch.empty((tokens, heads), dtype=torch.float32, device=decay_beta.device)
+    beta = torch.empty(
+        (tokens, heads, householder), dtype=torch.float32, device=decay_beta.device
+    )
+    if tokens == 0:
+        return g, beta
+    block_h = triton.next_power_of_2(heads)
+    block_b = triton.next_power_of_2(heads * householder)
+    lb = -1e30 if lower_bound is None else float(lower_bound)
+    _gdp_gates_kernel[(tokens,)](
+        decay_beta,
+        a_log,
+        dt_bias,
+        g,
+        beta,
+        decay_beta.stride(0),
+        decay_beta.stride(1),
+        g.stride(0),
+        g.stride(1),
+        beta.stride(0),
+        beta.stride(1),
+        beta.stride(2),
+        lb,
+        HEADS=heads,
+        HOUSEHOLDER=householder,
+        BLOCK_H=block_h,
+        BLOCK_B=block_b,
+    )
+    return g, beta
+
+
+@triton.jit
+def _gdp_gates_kernel(
+    decay_beta_ptr,
+    a_log_ptr,
+    dt_bias_ptr,
+    g_ptr,
+    beta_ptr,
+    stride_db0,
+    stride_db1,
+    stride_g0,
+    stride_g1,
+    stride_b0,
+    stride_b1,
+    stride_b2,
+    lower_bound,
+    HEADS: tl.constexpr,
+    HOUSEHOLDER: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+):
+    tok = tl.program_id(0)
+    offs_h = tl.arange(0, BLOCK_H)
+    mask_h = offs_h < HEADS
+    x = tl.load(decay_beta_ptr + tok * stride_db0 + offs_h * stride_db1, mask=mask_h, other=0.0).to(tl.float32)
+    a_log = tl.load(a_log_ptr + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+    dt_bias = tl.load(dt_bias_ptr + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+    z = x + dt_bias
+    # F.softplus threshold is 20; avoid exp overflow above it.
+    softplus = tl.where(z > 20.0, z, tl.log(1.0 + tl.exp(z)))
+    log_decay = -tl.exp(a_log) * softplus
+    log_decay = tl.maximum(log_decay, lower_bound)
+    tl.store(g_ptr + tok * stride_g0 + offs_h * stride_g1, log_decay, mask=mask_h)
+
+    offs_b = tl.arange(0, BLOCK_B)
+    mask_b = offs_b < HEADS * HOUSEHOLDER
+    y = tl.load(
+        decay_beta_ptr + tok * stride_db0 + (HEADS + offs_b) * stride_db1,
+        mask=mask_b,
+        other=0.0,
+    ).to(tl.float32)
+    b = 1.0 / (1.0 + tl.exp(-y))
+    h = offs_b // HOUSEHOLDER
+    step = offs_b % HOUSEHOLDER
+    tl.store(
+        beta_ptr + tok * stride_b0 + h * stride_b1 + step * stride_b2,
+        b,
+        mask=mask_b,
+    )
 
 
 def causal_conv(x, history, weight):
@@ -191,6 +325,267 @@ def gdp_decode(q, k, v, log_decay, beta, state):
     return out, out_state
 
 
+@triton.jit
+def _gdp_decode_conv_kernel(
+    conv_state_ptr,
+    x_ptr,
+    weight_ptr,
+    out_ptr,
+    slots_ptr,
+    positions_ptr,
+    offsets_ptr,
+    stride_cs0,
+    stride_cs1,
+    stride_cs2,
+    stride_x0,
+    stride_x1,
+    stride_w0,
+    stride_w1,
+    stride_o0,
+    stride_o1,
+    num_slots,
+    null_block_id,
+    DIM: tl.constexpr,
+    STATE_LEN: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """One-token causal conv directly on the paged cache.
+
+    Reads the conv history from the state cache, computes the depthwise conv
+    and SiLU, and writes the shifted history back in the same launch.  This
+    replaces the pack/transpose/masked_fill/cat/copy chain used by the
+    eager decode path.
+    """
+    pid = tl.program_id(0)
+    num_tiles = tl.cdiv(DIM, BLOCK)
+    r = pid // num_tiles
+    tile = pid % num_tiles
+    c = tile * BLOCK + tl.arange(0, BLOCK)
+    mask = c < DIM
+
+    slot = tl.load(slots_ptr + r).to(tl.int64)
+    start = tl.load(offsets_ptr + r).to(tl.int64)
+    end = tl.load(offsets_ptr + r + 1).to(tl.int64)
+    has_tok = end > start
+    active = has_tok & (slot >= 0) & (slot < num_slots)
+    pos = tl.load(positions_ptr + start, mask=has_tok, other=1)
+    safe_slot = tl.where(active, slot, 0)
+
+    hist_base = conv_state_ptr + safe_slot * stride_cs0 + c * stride_cs1
+    read_mask = mask & active & (pos != 0)
+    h0 = tl.load(hist_base + 0 * stride_cs2, mask=read_mask, other=0.0).to(tl.float32)
+    h1 = tl.load(hist_base + 1 * stride_cs2, mask=read_mask, other=0.0).to(tl.float32)
+    h2 = tl.load(hist_base + 2 * stride_cs2, mask=read_mask, other=0.0).to(tl.float32)
+
+    x = tl.load(x_ptr + r * stride_x0 + c * stride_x1, mask=mask, other=0.0).to(tl.float32)
+    w_ptr = weight_ptr + c * stride_w0
+    w0 = tl.load(w_ptr + 0 * stride_w1, mask=mask, other=0.0).to(tl.float32)
+    w1 = tl.load(w_ptr + 1 * stride_w1, mask=mask, other=0.0).to(tl.float32)
+    w2 = tl.load(w_ptr + 2 * stride_w1, mask=mask, other=0.0).to(tl.float32)
+    w3 = tl.load(w_ptr + 3 * stride_w1, mask=mask, other=0.0).to(tl.float32)
+    acc = h0 * w0 + h1 * w1 + h2 * w2 + x * w3
+    y = acc / (1.0 + tl.exp(-acc))
+    y = tl.where(active, y, 0.0)
+    tl.store(out_ptr + r * stride_o0 + c * stride_o1, y.to(out_ptr.dtype.element_ty), mask=mask)
+
+    write_mask = mask & active & (slot != null_block_id)
+    tl.store(hist_base + 0 * stride_cs2, h1.to(conv_state_ptr.dtype.element_ty), mask=write_mask)
+    tl.store(hist_base + 1 * stride_cs2, h2.to(conv_state_ptr.dtype.element_ty), mask=write_mask)
+    tl.store(hist_base + 2 * stride_cs2, x.to(conv_state_ptr.dtype.element_ty), mask=write_mask)
+
+
+def gdp_decode_conv(conv_cache, x, weight_t, out, slots, positions, offsets, block=128):
+    """Fused decode conv update writing output and history cache in place.
+
+    ``weight_t`` is the transposed conv filter ``[width, dim]`` so that both
+    the history rows and the tap loads are contiguous along channels.
+    """
+    state_len = conv_cache.size(2)
+    width = weight_t.size(0)
+    requests, dim = x.size(0), x.size(1)
+    assert state_len == width - 1 and state_len == 3
+    assert weight_t.size(1) == dim
+    assert requests == slots.numel()
+    grid = (requests * triton.cdiv(dim, block),)
+    _gdp_decode_conv_kernel[grid](
+        conv_cache,
+        x,
+        weight_t,
+        out,
+        slots,
+        positions,
+        offsets,
+        conv_cache.stride(0),
+        conv_cache.stride(1),
+        conv_cache.stride(2),
+        x.stride(0),
+        x.stride(1),
+        weight_t.stride(1),
+        weight_t.stride(0),
+        out.stride(0),
+        out.stride(1),
+        conv_cache.size(0),
+        int(NULL_BLOCK_ID),
+        DIM=dim,
+        STATE_LEN=state_len,
+        WIDTH=width,
+        BLOCK=block,
+    )
+
+
+@triton.jit
+def _gdp_decode_cache_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    g_ptr,
+    beta_ptr,
+    state_cache_ptr,
+    out_ptr,
+    slots_ptr,
+    positions_ptr,
+    offsets_ptr,
+    stride_qr,
+    stride_qh,
+    stride_kr,
+    stride_kh,
+    stride_ks,
+    stride_vr,
+    stride_vh,
+    stride_vs,
+    stride_gr,
+    stride_gh,
+    stride_br,
+    stride_bh,
+    stride_bs,
+    stride_sc0,
+    stride_sc1,
+    stride_sc2,
+    stride_sc3,
+    stride_or,
+    stride_oh,
+    num_slots,
+    null_block_id,
+    scale,
+    HEADS: tl.constexpr,
+    HOUSEHOLDER: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+):
+    """Decode GDP state update directly on the paged state cache."""
+    num_v_tiles = tl.cdiv(V, BV)
+    pid = tl.program_id(0)
+    pid_v = pid % num_v_tiles
+    pid_rh = pid // num_v_tiles
+    r = pid_rh // HEADS
+    h = pid_rh % HEADS
+    offs_k = tl.arange(0, BK)
+    offs_v = pid_v * BV + tl.arange(0, BV)
+    mask_k = offs_k < K
+    mask_v = offs_v < V
+    mask_h = mask_v[:, None] & mask_k[None, :]
+
+    slot = tl.load(slots_ptr + r).to(tl.int64)
+    start = tl.load(offsets_ptr + r).to(tl.int64)
+    end = tl.load(offsets_ptr + r + 1).to(tl.int64)
+    has_tok = end > start
+    active = has_tok & (slot >= 0) & (slot < num_slots)
+    pos = tl.load(positions_ptr + start, mask=has_tok, other=1)
+    safe_slot = tl.where(active, slot, 0)
+    cache_ptrs = (
+        state_cache_ptr
+        + safe_slot * stride_sc0
+        + h * stride_sc1
+        + offs_v[:, None] * stride_sc2
+        + offs_k[None, :] * stride_sc3
+    )
+
+    g = tl.load(g_ptr + r * stride_gr + h * stride_gh).to(tl.float32)
+    read_mask = mask_h & active & (pos != 0)
+    b_h = tl.load(cache_ptrs, mask=read_mask, other=0.0).to(tl.float32) * tl.exp(g)
+    k_ptrs = k_ptr + r * stride_kr + h * stride_kh + offs_k
+    v_ptrs = v_ptr + r * stride_vr + h * stride_vh + offs_v
+    beta_ptrs = beta_ptr + r * stride_br + h * stride_bh
+    for step in tl.static_range(HOUSEHOLDER):
+        b_k = tl.load(k_ptrs + step * stride_ks, mask=mask_k, other=0.0).to(tl.float32)
+        b_k = b_k * tl.rsqrt(tl.sum(b_k * b_k, axis=0) + 1e-6)
+        b_v = tl.load(v_ptrs + step * stride_vs, mask=mask_v, other=0.0).to(tl.float32)
+        b_beta = tl.load(beta_ptrs + step * stride_bs).to(tl.float32)
+        prediction = tl.sum(b_h * b_k[None, :], axis=1)
+        b_v = (b_v - prediction) * b_beta
+        b_h = b_h + b_v[:, None] * b_k[None, :]
+
+    b_q = tl.load(q_ptr + r * stride_qr + h * stride_qh + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+    b_q = b_q * tl.rsqrt(tl.sum(b_q * b_q, axis=0) + 1e-6)
+    b_o = tl.sum(b_h * b_q[None, :], axis=1) * scale
+    b_o = tl.where(active, b_o, 0.0)
+    tl.store(out_ptr + r * stride_or + h * stride_oh + offs_v, b_o.to(out_ptr.dtype.element_ty), mask=mask_v)
+    write_mask = mask_h & active & (slot != null_block_id)
+    tl.store(cache_ptrs, b_h.to(state_cache_ptr.dtype.element_ty), mask=write_mask)
+
+
+def gdp_decode_cache(q, k, v, log_decay, beta, state_cache, slots, positions, offsets):
+    """Fused decode output/state update operating directly on state_cache."""
+    requests, heads, key_dim = q.size(0), q.size(1), q.size(-1)
+    value_dim = v.size(-1)
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+    if k.stride(-1) != 1:
+        k = k.contiguous()
+    if v.stride(-1) != 1:
+        v = v.contiguous()
+    log_decay = log_decay.contiguous()
+    beta = beta.contiguous()
+    out = torch.empty((requests, heads, value_dim), dtype=q.dtype, device=q.device)
+    bk = triton.next_power_of_2(key_dim)
+    bv = min(64, triton.next_power_of_2(value_dim))
+    grid = (requests * heads * triton.cdiv(value_dim, bv),)
+    _gdp_decode_cache_kernel[grid](
+        q,
+        k,
+        v,
+        log_decay,
+        beta,
+        state_cache,
+        out,
+        slots,
+        positions,
+        offsets,
+        q.stride(0),
+        q.stride(1),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        log_decay.stride(0),
+        log_decay.stride(1),
+        beta.stride(0),
+        beta.stride(1),
+        beta.stride(2),
+        state_cache.stride(0),
+        state_cache.stride(1),
+        state_cache.stride(2),
+        state_cache.stride(3),
+        out.stride(0),
+        out.stride(1),
+        state_cache.size(0),
+        int(NULL_BLOCK_ID),
+        key_dim**-0.5,
+        HEADS=heads,
+        HOUSEHOLDER=k.size(2),
+        K=key_dim,
+        V=value_dim,
+        BK=bk,
+        BV=bv,
+    )
+    return out
+
+
 def write_decode_states(conv_cache, state_cache, history, state, slots, offsets):
     """Skip zero-length graph rows and the null blocks used during capture."""
     destinations = slots.masked_fill(slots == NULL_BLOCK_ID, PAD_SLOT_ID)
@@ -261,6 +656,13 @@ def route_tokens(x, ids, num_experts):
     top_k = ids.size(1)
     if x.size(0) == 1 and x.device.type == "npu" and ids.device.type == "npu":
         return _route_single_token(x, ids, num_experts, top_k)
+    if (
+        x.device.type == "npu"
+        and ids.device.type == "npu"
+        and x.size(0) <= _ROUTE_MULTI_MAX_TOKENS
+        and x.size(1) <= 1024
+    ):
+        return _route_multi_token(x, ids, num_experts, top_k)
     # Upstream marks padding with -1 and zero routing weights. Give those
     # rows a valid group so that the scatter and inverse permutation stay total.
     ids = ids.flatten().long().clamp_min(0)
@@ -320,6 +722,145 @@ def _route_single_token(x, ids, num_experts, top_k):
     return x.expand(top_k, -1).contiguous(), order, ends
 
 
+_ROUTE_MULTI_MAX_TOKENS = 64
+
+
+@triton.jit
+def _route_multi_kernel(
+    ids_ptr,
+    order_ptr,
+    inv_ptr,
+    ends_ptr,
+    P,
+    NUM_EXPERTS: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+):
+    """Build grouped order/inverse and cumulative expert ends in one launch."""
+    pid = tl.program_id(0)
+    if pid < P:
+        my_id = tl.maximum(tl.load(ids_ptr + pid).to(tl.int32), 0)
+        rank = 0
+        num_chunks = tl.cdiv(P, BLOCK_P)
+        for chunk in range(0, num_chunks):
+            offs = chunk * BLOCK_P + tl.arange(0, BLOCK_P)
+            mask = offs < P
+            other = tl.maximum(tl.load(ids_ptr + offs, mask=mask, other=0).to(tl.int32), 0)
+            less = (other < my_id) | ((other == my_id) & (offs < pid))
+            rank += tl.sum((less & mask).to(tl.int32), axis=0)
+        tl.store(order_ptr + rank, pid.to(tl.int64))
+        tl.store(inv_ptr + pid, rank.to(tl.int32))
+    else:
+        expert = pid - P
+        count = 0
+        num_chunks = tl.cdiv(P, BLOCK_P)
+        for chunk in range(0, num_chunks):
+            offs = chunk * BLOCK_P + tl.arange(0, BLOCK_P)
+            mask = offs < P
+            other = tl.maximum(tl.load(ids_ptr + offs, mask=mask, other=-1).to(tl.int32), 0)
+            count += tl.sum(((other <= expert) & mask).to(tl.int32), axis=0)
+        tl.store(ends_ptr + expert, count.to(tl.int64))
+
+
+@triton.jit
+def _route_multi_scatter_kernel(
+    x_ptr,
+    order_ptr,
+    grouped_ptr,
+    hidden,
+    stride_x0,
+    stride_x1,
+    stride_g0,
+    stride_g1,
+    TOPK: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    pos = tl.program_id(0)
+    pair = tl.load(order_ptr + pos).to(tl.int32)
+    tok = pair // TOPK
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < hidden
+    value = tl.load(x_ptr + tok * stride_x0 + offs * stride_x1, mask=mask, other=0.0)
+    tl.store(grouped_ptr + pos * stride_g0 + offs * stride_g1, value, mask=mask)
+
+
+def _route_multi_token(x, ids, num_experts, top_k):
+    num_tokens, hidden = x.size(0), x.size(1)
+    pairs = num_tokens * top_k
+    ids_flat = ids.reshape(-1)
+    if not ids_flat.is_contiguous():
+        ids_flat = ids_flat.contiguous()
+    order = torch.empty(pairs, dtype=torch.int64, device=x.device)
+    inv = torch.empty(pairs, dtype=torch.int32, device=x.device)
+    ends = torch.empty(num_experts, dtype=torch.int64, device=x.device)
+    grouped = torch.empty((pairs, hidden), dtype=x.dtype, device=x.device)
+    block_p = 128
+    _route_multi_kernel[(pairs + num_experts,)](
+        ids_flat,
+        order,
+        inv,
+        ends,
+        pairs,
+        NUM_EXPERTS=num_experts,
+        TOPK=top_k,
+        BLOCK_P=block_p,
+    )
+    block_h = triton.next_power_of_2(hidden)
+    _route_multi_scatter_kernel[(pairs,)](
+        x,
+        order,
+        grouped,
+        hidden,
+        x.stride(0),
+        x.stride(1),
+        grouped.stride(0),
+        grouped.stride(1),
+        TOPK=top_k,
+        BLOCK_H=block_h,
+    )
+    order._route_inv = inv
+    return grouped, order, ends
+
+
+@triton.jit
+def _invert_order_kernel(order_ptr, inv_ptr, P, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < P
+    pair = tl.load(order_ptr + offs, mask=mask, other=0).to(tl.int32)
+    tl.store(inv_ptr + pair, offs.to(tl.int32), mask=mask)
+
+
+@triton.jit
+def _combine_multi_token_kernel(
+    output_ptr,
+    inv_ptr,
+    scores_ptr,
+    result_ptr,
+    hidden,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    tok = tl.program_id(0)
+    tile = tl.program_id(1)
+    offs = tile * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < hidden
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    base = tok * TOPK
+    for k in tl.static_range(TOPK):
+        pair = base + k
+        pos = tl.load(inv_ptr + pair).to(tl.int32)
+        weight = tl.load(scores_ptr + pair).to(tl.float32)
+        value = tl.load(output_ptr + pos * hidden + offs, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        acc += value * weight
+    tl.store(
+        result_ptr + tok * hidden + offs,
+        acc.to(result_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
 def combine_tokens(output, order, scores):
     if (
         scores.size(0) == 1
@@ -340,6 +881,34 @@ def combine_tokens(output, order, scores):
             HIDDEN=hidden,
             TOPK=scores.size(1),
             BLOCK=block,
+        )
+        return result
+    if (
+        output.device.type == "npu"
+        and output.is_contiguous()
+        and scores.is_contiguous()
+        and order.is_contiguous()
+        and scores.size(0) <= _ROUTE_MULTI_MAX_TOKENS
+        and output.size(1) <= 1024
+        and output.size(0) == scores.size(0) * scores.size(1)
+    ):
+        num_tokens, top_k = scores.size(0), scores.size(1)
+        hidden = output.size(1)
+        pairs = num_tokens * top_k
+        inv = getattr(order, "_route_inv", None)
+        if inv is None or inv.numel() != pairs or inv.device != output.device:
+            inv = torch.empty(pairs, dtype=torch.int32, device=output.device)
+            block = 256
+            _invert_order_kernel[(triton.cdiv(pairs, block),)](
+                order, inv, pairs, BLOCK=block
+            )
+        result = torch.empty(
+            (num_tokens, hidden), dtype=output.dtype, device=output.device
+        )
+        block_h = 256
+        grid = (num_tokens, triton.cdiv(hidden, block_h))
+        _combine_multi_token_kernel[grid](
+            output, inv, scores, result, hidden, TOPK=top_k, BLOCK=block_h
         )
         return result
     restored = torch.empty_like(output).index_copy_(0, order, output)

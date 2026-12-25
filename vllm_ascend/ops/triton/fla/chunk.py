@@ -223,19 +223,55 @@ def chunk_gated_delta_rule_fwd(
             h = h.transpose(1, 2).contiguous()
             v_new = v_new.transpose(1, 2).contiguous()
 
+    # The Catlass chunk_fwd_o kernel iterates value heads in pairs.  With an
+    # odd number of local value heads (e.g. 24 / TP8 = 3) it accesses one
+    # extra head past the end of q/k/v/h/o and corrupts neighbouring device
+    # memory.  Pad a dummy head group for the kernel call and slice it back.
+    num_v_heads = v_new.shape[1]
+    num_k_heads = q_ascendc.shape[1]
+    q_o, k_o, v_o, h_o, g_o = q_ascendc, k_ascendc, v_new, h, g_transpose
+    if num_v_heads % 2 == 1:
+        assert num_v_heads % num_k_heads == 0, (
+            f"chunk_fwd_o_vllm: v heads ({num_v_heads}) must be a multiple of "
+            f"k heads ({num_k_heads})"
+        )
+        head_groups = num_v_heads // num_k_heads
+        q_o = torch.cat(
+            (q_ascendc, q_ascendc.new_zeros((q_ascendc.shape[0], 1, *q_ascendc.shape[2:]))),
+            dim=1,
+        )
+        k_o = torch.cat(
+            (k_ascendc, k_ascendc.new_zeros((k_ascendc.shape[0], 1, *k_ascendc.shape[2:]))),
+            dim=1,
+        )
+        v_o = torch.cat(
+            (v_new, v_new.new_zeros((v_new.shape[0], head_groups, *v_new.shape[2:]))),
+            dim=1,
+        )
+        h_o = torch.cat(
+            (h, h.new_zeros((h.shape[0], head_groups, *h.shape[2:]))),
+            dim=1,
+        )
+        g_o = torch.cat(
+            (g_transpose, g_transpose.new_zeros((g_transpose.shape[0], head_groups, *g_transpose.shape[2:]))),
+            dim=1,
+        )
+
     o_ascendc = torch.ops._C_ascend.chunk_fwd_o_vllm(
-        q_ascendc,
-        k_ascendc,
-        v_new,
-        h,
+        q_o,
+        k_o,
+        v_o,
+        h_o,
         scale,
-        g=g_transpose,
+        g=g_o,
         g_gamma=None,
         cu_seqlens=cu_seqlens_host,
         chunk_indices=chunk_indices_chunk64_host,
         chunk_size=64,
         transpose_state_layout=False,
     )
+    if num_v_heads % 2 == 1:
+        o_ascendc = o_ascendc[:, :num_v_heads]
 
     o = o_ascendc.to(torch.bfloat16).transpose(1, 2).contiguous()
     if SUPPRESS_LEVEL < 3:

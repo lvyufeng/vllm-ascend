@@ -193,3 +193,45 @@ def test_chunk_forward_only_returns_converted_intermediates_when_requested(monke
         assert result[4] is q
         torch.testing.assert_close(result[5], h)
         torch.testing.assert_close(result[6], v_new)
+
+
+@pytest.mark.parametrize(("v_heads", "padded_heads"), [(3, 4), (4, 4)])
+def test_chunk_forward_pads_odd_value_heads_for_fwd_o(monkeypatch, v_heads, padded_heads):
+    bsz, seqlen, k_dim, v_dim = 1, 2, 8, 8
+    q = torch.zeros(bsz, seqlen, v_heads, k_dim, dtype=torch.bfloat16)
+    v = torch.zeros(bsz, seqlen, v_heads, v_dim, dtype=torch.bfloat16)
+    g = torch.zeros(bsz, seqlen, v_heads)
+    initial = torch.zeros(bsz, v_heads, k_dim, v_dim)
+    h = torch.zeros(bsz, 1, v_heads, k_dim, v_dim, dtype=torch.bfloat16)
+    v_new = torch.zeros(bsz, seqlen, v_heads, v_dim, dtype=torch.bfloat16)
+    seen = {}
+
+    def fake_fwd_o(q_o, k_o, v_o, h_o, scale, **kwargs):
+        seen["q_heads"] = q_o.shape[1]
+        seen["k_heads"] = k_o.shape[1]
+        seen["v_heads"] = v_o.shape[1]
+        seen["h_heads"] = h_o.shape[1]
+        seen["g_heads"] = kwargs["g"].shape[1]
+        return torch.zeros(bsz, v_o.shape[1], seqlen, v_dim, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(chunk, "get_forward_context", lambda: SimpleNamespace(attn_metadata=None))
+    monkeypatch.setattr(chunk, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(chunk, "chunk_local_cumsum", lambda tensor, **kwargs: tensor)
+    monkeypatch.setattr(chunk, "chunk_scaled_dot_kkt_fwd", lambda **kwargs: torch.zeros(1))
+    monkeypatch.setattr(chunk, "solve_tril", lambda **kwargs: kwargs["A"])
+    monkeypatch.setattr(chunk, "recompute_w_u_fwd", lambda **kwargs: (q, v))
+    monkeypatch.setattr(chunk, "chunk_gated_delta_rule_fwd_h", lambda **kwargs: (h, v_new, initial))
+    monkeypatch.setattr("vllm.third_party.flash_linear_attention.ops.utils.SUPPRESS_LEVEL", 0)
+    monkeypatch.setattr(torch.ops._C_ascend, "chunk_fwd_o_vllm", fake_fwd_o, raising=False)
+
+    result = chunk.chunk_gated_delta_rule_fwd(
+        q, q, v, g, g, 0.1, initial, True, use_triton_recurrence=True
+    )
+    assert seen == {
+        "q_heads": padded_heads,
+        "k_heads": padded_heads,
+        "v_heads": padded_heads,
+        "h_heads": padded_heads,
+        "g_heads": padded_heads,
+    }
+    assert result[1].shape == (bsz, seqlen, v_heads, v_dim)

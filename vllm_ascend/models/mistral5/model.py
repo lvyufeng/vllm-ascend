@@ -24,7 +24,6 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
         install_wide_residual()
         from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 
-        AscendAttentionBackend.uses_contiguous_cache_components = True
         config = vllm_config.model_config.hf_text_config
         # Upstream hard-codes the layer constructors. Scope substitutions to
         # construction until vLLM exposes factories. Dense MQA needs no indexer,
@@ -40,6 +39,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
             patch.multiple(moe, FusedMoEFactory=NanoExperts, ClampedReLU2FeedForward=NanoFFN),
         ):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+        AscendAttentionBackend.uses_contiguous_cache_components = True
         for module in self.modules():
             if isinstance(module, moe.MistralLatentMoE) and module.shared_experts is not None:
                 fuse_moe_allreduce(module)
@@ -140,4 +140,8 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                 missing.update(f"{name}.{shard}" for shard in module.pop_missing_shards())
         if missing:
             raise ValueError(f"Incomplete Nano text checkpoint, missing {sorted(missing)[:8]}")
+        for module in self.modules():
+            prepare_conv_weight = getattr(module, "_prepare_decode_conv_weight", None)
+            if prepare_conv_weight is not None:
+                prepare_conv_weight()
         return loaded

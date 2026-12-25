@@ -356,6 +356,69 @@ class TestMistral5Nano(unittest.TestCase):
         ).sum(1).to(output.dtype)
         torch.testing.assert_close(ops.combine_tokens(output, order, scores), expected)
 
+    def test_multi_token_routing_matches_reference(self):
+        if not hasattr(torch, "npu") or not torch.npu.is_available():
+            self.skipTest("requires an Ascend NPU")
+        ops = self._import_nano("ops")
+        torch.manual_seed(0)
+        tokens, top_k, experts, hidden = 4, 10, 512, 64
+        x = torch.randn(tokens, hidden, dtype=torch.bfloat16, device="npu")
+        ids = torch.randint(0, experts, (tokens, top_k), dtype=torch.int32, device="npu")
+        ids[0, 0] = -1
+        scores = torch.rand(tokens, top_k, dtype=torch.float32, device="npu")
+        grouped, order, ends = ops.route_tokens(x, ids, experts)
+        flat_ids = ids.flatten().long().clamp_min(0)
+        expected_ends = torch.zeros(experts, dtype=torch.int64, device="npu")
+        expected_ends.scatter_add_(0, flat_ids, torch.ones_like(flat_ids))
+        self.assertEqual(ends.tolist(), expected_ends.cumsum(0).tolist())
+        self.assertEqual(sorted(order.tolist()), list(range(tokens * top_k)))
+        torch.testing.assert_close(
+            grouped, x.index_select(0, order // top_k)
+        )
+        output = torch.randn(
+            tokens * top_k, hidden, dtype=torch.bfloat16, device="npu"
+        )
+        expected = (
+            torch.empty_like(output)
+            .index_copy_(0, order, output)
+            .view(tokens, top_k, hidden)
+            .float()
+            * scores.unsqueeze(-1)
+        ).sum(1).to(output.dtype)
+        torch.testing.assert_close(
+            ops.combine_tokens(output, order, scores), expected
+        )
+
+    def test_fused_gdp_gates_and_dense_activation(self):
+        if not hasattr(torch, "npu") or not torch.npu.is_available():
+            self.skipTest("requires an Ascend NPU")
+        ops = self._import_nano("ops")
+        torch.manual_seed(1)
+        tokens, heads, householder = 3, 3, 3
+        decay_beta = torch.randn(
+            tokens,
+            heads + heads * householder,
+            dtype=torch.bfloat16,
+            device="npu",
+        )
+        a_log = torch.randn(heads, dtype=torch.float32, device="npu")
+        dt_bias = torch.randn(heads, dtype=torch.float32, device="npu")
+        g, beta = ops.gdp_gates(
+            decay_beta, a_log, dt_bias, heads, householder, -5.0
+        )
+        expected_g = (
+            -a_log.float().exp()
+            * torch.nn.functional.softplus(decay_beta[:, :heads].float() + dt_bias)
+        ).clamp_min(-5.0)
+        expected_beta = (
+            decay_beta[:, heads:].float().sigmoid().view(tokens, heads, householder)
+        )
+        torch.testing.assert_close(g, expected_g)
+        torch.testing.assert_close(beta, expected_beta)
+        x = torch.randn(128, 64, dtype=torch.bfloat16, device="npu") * 4.0
+        expected = torch.relu(7.0 * torch.tanh(x.float() / 7.0)).square().to(x.dtype)
+        torch.testing.assert_close(ops.clamped_relu2_dense(x, 7.0), expected)
+
     def test_routed_experts_round_before_squaring(self):
         x = torch.linspace(-20, 20, 128).bfloat16()
         expected = (16.0 * torch.tanh(x.float() / 16.0)).bfloat16().relu().square()

@@ -995,8 +995,43 @@ def _allocate_kv_cache(
     if use_hybrid_layout or is_paired_sfa:
         hybrid_backing = _allocate_int8_cache_tensor(kv_cache_config.kv_cache_tensors[0].size, alignment, device)
 
+    # Contiguous component views (e.g. contiguous K/V planes) place a block's
+    # bytes across half-pages, so they must not alias a backing shared with
+    # other cache groups that overlay it at whole-page granularity. Give each
+    # such descriptor a dedicated backing allocation.
     aliases = get_shared_backing_layers(kv_cache_config.kv_cache_groups)
-    for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
+    contig_backings: dict[int, torch.Tensor] = {}
+    contig_attn_layers = None
+    if hybrid_backing is not None:
+        for desc_idx, desc in enumerate(kv_cache_config.kv_cache_tensors):
+            desc_names = get_kv_cache_tensor_layers(desc)
+            if not desc_names or desc_names[0] in aliases:
+                continue
+            needs_contig_backing = False
+            for name in desc_names:
+                spec = layer_kv_cache_spec.get(name)
+                if not isinstance(spec, AttentionSpec) or isinstance(spec, MambaSpec):
+                    continue
+                # Block-strided descriptors already keep each page within its
+                # physical slot, so sharing the hybrid backing is safe.
+                if getattr(spec, "indexes_kv_by_block_stride", False):
+                    continue
+                if contig_attn_layers is None:
+                    try:
+                        contig_attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
+                    except (AttributeError, KeyError, TypeError):
+                        contig_attn_layers = {}
+                layer = contig_attn_layers.get(name) if contig_attn_layers else None
+                backend = layer.get_attn_backend() if layer is not None and hasattr(layer, "get_attn_backend") else None
+                if _uses_contiguous_cache_components(backend, spec):
+                    needs_contig_backing = True
+                    break
+            if not needs_contig_backing:
+                continue
+            required = desc.offset + (len(desc_names) - 1) * desc.layer_stride + kv_cache_config.num_blocks * layer_kv_cache_spec[desc_names[0]].page_size_bytes
+            contig_backings[desc_idx] = _allocate_int8_cache_tensor(max(required, desc.size), alignment, device)
+
+    for desc_idx, kv_cache_tensor in enumerate(kv_cache_config.kv_cache_tensors):
         shared_names = get_kv_cache_tensor_layers(kv_cache_tensor)
         if not shared_names or shared_names[0] in aliases:
             continue
@@ -1053,11 +1088,17 @@ def _allocate_kv_cache(
             continue
 
         if hybrid_backing is not None:
+            own_backing = contig_backings.get(desc_idx)
+            backing = own_backing if own_backing is not None else hybrid_backing
             for layer_idx, layer_name in enumerate(shared_names):
                 layer_spec = layer_kv_cache_spec[layer_name]
                 layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
-                start = kv_cache_tensor.offset + layer_idx * kv_cache_tensor.layer_stride
-                kv_cache_raw_tensors[layer_name] = hybrid_backing[start : start + layer_size]
+                start = layer_idx * kv_cache_tensor.layer_stride
+                if own_backing is None:
+                    start += kv_cache_tensor.offset
+                if start + layer_size > backing.numel():
+                    raise ValueError(f"Hybrid KV cache view for {layer_name} exceeds the backing allocation.")
+                kv_cache_raw_tensors[layer_name] = backing[start : start + layer_size]
             continue
 
         # Mamba layers in the same descriptor share one raw allocation.

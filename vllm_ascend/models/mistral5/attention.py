@@ -16,7 +16,15 @@ from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefi
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 
 from .gdp_metadata import NanoGDPBackend
-from .ops import batch_causal_conv, gdp_decode, read_decode_states, write_decode_states
+from .ops import (
+    batch_causal_conv,
+    gdp_decode,
+    gdp_decode_cache,
+    gdp_decode_conv,
+    gdp_gates,
+    read_decode_states,
+    write_decode_states,
+)
 
 
 class NanoGDP(MistralGDPAttention):
@@ -59,16 +67,6 @@ class NanoGDP(MistralGDPAttention):
         output = output[0, self.num_householder - 1 :: self.num_householder, :, :value_dim]
         return output, state[..., :value_dim].transpose(-1, -2)
 
-    def _project(self, hidden_states, qkv_gate_input=None):
-        projected, _ = self.wqkv_gate(hidden_states if qkv_gate_input is None else qkv_gate_input)
-        mixed, gate = projected.split(
-            [(self.q_dim + self.k_dim + self.v_dim) // self.tp_size, self.output_dim // self.tp_size], dim=-1
-        )
-        decay_beta, _ = self.w_decay_beta(hidden_states)
-        decay, beta = decay_beta.split([self.local_v_heads, self.local_v_heads * self.num_householder], dim=-1)
-        decay, beta = self._gates(decay, self._beta_logits(beta))
-        return mixed, gate, decay, beta
-
     def _profile_prefill(self, hidden_states):
         # The memory profile has no bound cache or request metadata. Use the
         # full token budget and scratch state for a batch of synthetic prefills.
@@ -94,6 +92,38 @@ class NanoGDP(MistralGDPAttention):
         output, _ = self.o_proj(self.o_norm(output.flatten(1), gate))
         return output
 
+    def _project(self, hidden_states, qkv_gate_input=None):
+        projected, _ = self.wqkv_gate(hidden_states if qkv_gate_input is None else qkv_gate_input)
+        mixed, gate = projected.split(
+            [(self.q_dim + self.k_dim + self.v_dim) // self.tp_size, self.output_dim // self.tp_size], dim=-1
+        )
+        decay_beta, _ = self.w_decay_beta(hidden_states)
+        decay, beta = gdp_gates(
+            decay_beta,
+            self.A_log,
+            self.dt_bias,
+            self.local_v_heads,
+            self.num_householder,
+            self.decay_lower_bound,
+        )
+        return mixed, gate, decay, beta
+
+    def _prepare_decode_conv_weight(self):
+        self._conv_weight_t = self.conv1d.weight.detach().t().contiguous()
+
+    def _decode_conv_weight(self):
+        weight = self.conv1d.weight
+        weight_t = getattr(self, "_conv_weight_t", None)
+        if (
+            weight_t is None
+            or weight_t.device != weight.device
+            or weight_t.dtype != weight.dtype
+            or weight_t.shape != (weight.size(1), weight.size(0))
+        ):
+            self._prepare_decode_conv_weight()
+            weight_t = self._conv_weight_t
+        return weight_t
+
     def forward(self, positions, hidden_states, *, qkv_gate_input=None):
         metadata = self._metadata()
         if metadata is None:
@@ -115,6 +145,31 @@ class NanoGDP(MistralGDPAttention):
 
         conv_cache, weight = self._conv_state_and_weight()
         state_cache = self.kv_cache[1]
+        if num_decodes == num_tokens and conv_cache.size(2) == 3 and weight.size(1) == 4:
+            # Pure decode: keep the conv/state caches on device and update
+            # them in place in two fused Triton kernels.  The generic path
+            # below packs, transposes and masks full request rows for the
+            # mixed prefill case.
+            filtered = torch.empty_like(mixed)
+            decode_weight = getattr(self, "_decode_conv_weight", None)
+            weight_t = decode_weight() if decode_weight is not None else weight.t().contiguous()
+            gdp_decode_conv(
+                conv_cache,
+                mixed,
+                weight_t,
+                filtered,
+                slots,
+                positions,
+                offsets,
+            )
+            q, k, v = self._split_qkv(filtered)
+            output = gdp_decode_cache(q, k, v, decay, beta, state_cache, slots, positions, offsets)
+            output, _ = self.o_proj(self.o_norm(output.flatten(1), gate))
+            padding = hidden_states.size(0) - num_tokens
+            if padding:
+                output = torch.nn.functional.pad(output, (0, 0, 0, padding))
+            return output
+
         history, state = read_decode_states(conv_cache, state_cache, slots, offsets)
         # Recycled slots can contain a previous request, even for one-token prompts.
         fresh = positions.index_select(0, offsets[:-1].long()) == 0
