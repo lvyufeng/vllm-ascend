@@ -724,6 +724,7 @@ def _route_single_token_fused_kernel(
     ids_ptr,
     order_ptr,
     ends_ptr,
+    sorted_ids_ptr,
     x_ptr,
     grouped_ptr,
     hidden,
@@ -744,6 +745,7 @@ def _route_single_token_fused_kernel(
         less = (ids[None, :] < ids[:, None]) | ((ids[None, :] == ids[:, None]) & (j[None, :] < offs_k[:, None]))
         rank = tl.sum((less & mask_k[:, None] & mask_j[None, :]).to(tl.int32), axis=1)
         tl.store(order_ptr + rank, offs_k.to(tl.int64), mask=mask_k)
+        tl.store(sorted_ids_ptr + rank, ids.to(tl.int64), mask=mask_k)
         offs_e = tl.arange(0, E_BLOCK)
         counts = tl.sum(((offs_e[None, :] == ids[:, None]) & mask_k[:, None]).to(tl.int32), axis=0)
         ends = tl.cumsum(counts, axis=0)
@@ -767,10 +769,12 @@ def _route_single_token(x, ids, num_experts, top_k):
         if not x.is_contiguous():
             x = x.contiguous()
         grouped = torch.empty((top_k, hidden), dtype=x.dtype, device=x.device)
+        sorted_ids = torch.empty(top_k, dtype=torch.int64, device=x.device)
         _route_single_token_fused_kernel[(2,)](
             ids,
             order,
             ends,
+            sorted_ids,
             x,
             grouped,
             hidden,
@@ -780,6 +784,7 @@ def _route_single_token(x, ids, num_experts, top_k):
             E_BLOCK=e_block,
             BLOCK_H=triton.next_power_of_2(hidden),
         )
+        order._sorted_experts = sorted_ids
         return grouped, order, ends
     _route_single_token_separate_kernel[(1,)](
         ids,

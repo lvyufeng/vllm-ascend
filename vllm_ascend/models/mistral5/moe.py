@@ -47,13 +47,21 @@ class NanoExperts(nn.Module):
             return x
         scores, ids = self.route(x, router_logits, self.top_k, True)
         grouped, order, ends = route_tokens(x, ids, self.w1.size(0))
-        hidden = torch_npu.npu_grouped_matmul(
-            x=[grouped], weight=[self.w1], group_list=ends, group_list_type=0, split_item=2, group_type=0
-        )[0]
-        activated = routed_clamped_relu2(hidden, self.limit)
-        output = torch_npu.npu_grouped_matmul(
-            x=[activated], weight=[self.w2], group_list=ends, group_list_type=0, split_item=2, group_type=0
-        )[0]
+        expert_ids = getattr(order, "_sorted_experts", None) if x.size(0) == 1 and x.device.type == "npu" else None
+        if expert_ids is not None:
+            w1 = torch.index_select(self.w1, 0, expert_ids)
+            hidden = torch.bmm(grouped.unsqueeze(1), w1).squeeze(1)
+            activated = routed_clamped_relu2(hidden, self.limit)
+            w2 = torch.index_select(self.w2, 0, expert_ids)
+            output = torch.bmm(activated.unsqueeze(1), w2).squeeze(1)
+        else:
+            hidden = torch_npu.npu_grouped_matmul(
+                x=[grouped], weight=[self.w1], group_list=ends, group_list_type=0, split_item=2, group_type=0
+            )[0]
+            activated = routed_clamped_relu2(hidden, self.limit)
+            output = torch_npu.npu_grouped_matmul(
+                x=[activated], weight=[self.w2], group_list=ends, group_list_type=0, split_item=2, group_type=0
+            )[0]
         output = combine_tokens(output, order, scores)
         if self.reduce_results:
             output = tensor_model_parallel_all_reduce(output)
