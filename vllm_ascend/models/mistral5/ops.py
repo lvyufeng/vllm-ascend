@@ -443,6 +443,7 @@ def _gdp_decode_cache_kernel(
     beta_ptr,
     state_cache_ptr,
     out_ptr,
+    out_rows_ptr,
     slots_ptr,
     positions_ptr,
     offsets_ptr,
@@ -474,6 +475,7 @@ def _gdp_decode_cache_kernel(
     V: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    HAS_OUT_ROWS: tl.constexpr,
 ):
     """Decode GDP state update directly on the paged state cache."""
     num_v_tiles = tl.cdiv(V, BV)
@@ -522,12 +524,18 @@ def _gdp_decode_cache_kernel(
     b_q = b_q * tl.rsqrt(tl.sum(b_q * b_q, axis=0) + 1e-6)
     b_o = tl.sum(b_h * b_q[None, :], axis=1) * scale
     b_o = tl.where(active, b_o, 0.0)
-    tl.store(out_ptr + r * stride_or + h * stride_oh + offs_v, b_o.to(out_ptr.dtype.element_ty), mask=mask_v)
+    if HAS_OUT_ROWS:
+        out_row = tl.load(out_rows_ptr + r).to(tl.int64)
+    else:
+        out_row = r
+    tl.store(out_ptr + out_row * stride_or + h * stride_oh + offs_v, b_o.to(out_ptr.dtype.element_ty), mask=mask_v)
     write_mask = mask_h & active & (slot != null_block_id)
     tl.store(cache_ptrs, b_h.to(state_cache_ptr.dtype.element_ty), mask=write_mask)
 
 
-def gdp_decode_cache(q, k, v, log_decay, beta, state_cache, slots, positions, offsets):
+def gdp_decode_cache(
+    q, k, v, log_decay, beta, state_cache, slots, positions, offsets, *, out=None, out_rows=None
+):
     """Fused decode output/state update operating directly on state_cache."""
     requests, heads, key_dim = q.size(0), q.size(1), q.size(-1)
     value_dim = v.size(-1)
@@ -539,7 +547,12 @@ def gdp_decode_cache(q, k, v, log_decay, beta, state_cache, slots, positions, of
         v = v.contiguous()
     log_decay = log_decay.contiguous()
     beta = beta.contiguous()
-    out = torch.empty((requests, heads, value_dim), dtype=q.dtype, device=q.device)
+    has_out_rows = out is not None
+    if out is None:
+        out = torch.empty((requests, heads, value_dim), dtype=q.dtype, device=q.device)
+    else:
+        assert out_rows is not None
+        assert out_rows.numel() == requests
     bk = triton.next_power_of_2(key_dim)
     bv = min(64, triton.next_power_of_2(value_dim))
     grid = (requests * heads * triton.cdiv(value_dim, bv),)
@@ -551,6 +564,7 @@ def gdp_decode_cache(q, k, v, log_decay, beta, state_cache, slots, positions, of
         beta,
         state_cache,
         out,
+        out_rows if has_out_rows else slots,
         slots,
         positions,
         offsets,
@@ -582,6 +596,7 @@ def gdp_decode_cache(q, k, v, log_decay, beta, state_cache, slots, positions, of
         V=value_dim,
         BK=bk,
         BV=bv,
+        HAS_OUT_ROWS=has_out_rows,
     )
     return out
 

@@ -137,6 +137,37 @@ class TestMistral5Nano(unittest.TestCase):
         self.assertEqual(prefill.step_offsets.tolist(), [0, 30, 60, 126])
         self.assertEqual(prefill.step_chunks.cu_seqlens_host, (0, 30, 60, 126))
         self.assertEqual(prefill.step_chunks.chunk_indices_chunk64.tolist(), [[0, 0], [1, 0], [2, 0], [2, 1]])
+        self.assertIsNone(prefill.short_plan)
+
+    def test_short_prefill_plan_uses_step_tokens_and_slots(self):
+        builder = object.__new__(NanoGDPMetadataBuilder)
+        text = SimpleNamespace(linear_num_householder=3, linear_num_value_heads=24)
+        builder.vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(tensor_parallel_size=4), model_config=SimpleNamespace(hf_text_config=text)
+        )
+        starts = (0, 1, 3, 6)
+        qsl = torch.tensor([0, 1, 3, 6])
+        meta = SimpleNamespace(
+            num_prefills=3,
+            num_decodes=0,
+            num_spec_decodes=0,
+            num_actual_tokens=6,
+            non_spec_query_start_loc=qsl,
+            prefill_query_start_loc=qsl,
+            has_initial_state=torch.tensor([False, False, False]),
+            non_spec_prefill_metadata=None,
+            non_spec_state_indices_tensor=torch.tensor([5, 7, 9], dtype=torch.int32),
+        )
+        builder._attach_non_spec_prefill_metadata(meta, SimpleNamespace(cu_seqlens_host=starts), torch.tensor([5, 7, 9]))
+        prefill = meta.non_spec_prefill_metadata
+        self.assertIsNone(prefill.step_chunks)
+        self.assertIsNotNone(prefill.short_plan)
+        steps, tokens, slots, out_rows, offsets = prefill.short_plan
+        self.assertEqual(steps, 3)
+        self.assertEqual(tokens.tolist(), [[0, 1, 3], [0, 2, 4], [0, 0, 5]])
+        self.assertEqual(slots.tolist(), [[5, 7, 9], [-1, 7, 9], [-1, -1, 9]])
+        self.assertEqual(out_rows.tolist(), [[0, 1, 3], [6, 2, 4], [6, 7, 5]])
+        self.assertEqual(offsets.tolist(), [0, 1, 2, 3])
 
     def test_mixed_batch_convolution_keeps_separate_histories(self):
         x = torch.arange(21).view(7, 3).float() / 10
@@ -418,6 +449,64 @@ class TestMistral5Nano(unittest.TestCase):
         x = torch.randn(128, 64, dtype=torch.bfloat16, device="npu") * 4.0
         expected = torch.relu(7.0 * torch.tanh(x.float() / 7.0)).square().to(x.dtype)
         torch.testing.assert_close(ops.clamped_relu2_dense(x, 7.0), expected)
+
+    def test_gdp_decode_cache_scatter_rows_and_inactive_slots(self):
+        if not hasattr(torch, "npu") or not torch.npu.is_available():
+            self.skipTest("requires an Ascend NPU")
+        ops = self._import_nano("ops")
+        torch.manual_seed(4)
+        heads, key_dim, value_dim, householder = 2, 8, 4, 2
+        tokens, slots_count = 3, 4
+        q = torch.randn(tokens, heads, key_dim, dtype=torch.bfloat16, device="npu")
+        k = torch.randn(tokens, heads, householder, key_dim, dtype=torch.bfloat16, device="npu")
+        v = torch.randn(tokens, heads, householder, value_dim, dtype=torch.bfloat16, device="npu")
+        g = torch.randn(tokens, heads, dtype=torch.float32, device="npu")
+        beta = torch.randn(tokens, heads, householder, dtype=torch.float32, device="npu")
+        initial = torch.randn(slots_count, heads, value_dim, key_dim, dtype=torch.float32, device="npu")
+        state = initial.clone()
+        out = torch.empty(tokens + 2, heads, value_dim, dtype=torch.bfloat16, device="npu")
+        step_offsets = torch.tensor([0, 1, 2], dtype=torch.int32, device="npu")
+        # Request 0 has one token in slot 1; request 1 has two tokens in slot 3.
+        for step, (token_idx, slots, positions, rows) in enumerate(
+            (
+                ([0, 1], [1, 3], [0, 0], [0, 1]),
+                ([0, 2], [-1, 3], [0, 1], [4, 2]),
+            )
+        ):
+            idx = torch.tensor(token_idx, device="npu")
+            ops.gdp_decode_cache(
+                q.index_select(0, idx),
+                k.index_select(0, idx),
+                v.index_select(0, idx),
+                g.index_select(0, idx),
+                beta.index_select(0, idx),
+                state,
+                torch.tensor(slots, dtype=torch.int64, device="npu"),
+                torch.tensor(positions, dtype=torch.int64, device="npu"),
+                step_offsets,
+                out=out,
+                out_rows=torch.tensor(rows, dtype=torch.int64, device="npu"),
+            )
+        reference_state = initial.clone()
+        reference_out = torch.empty(tokens, heads, value_dim, dtype=torch.bfloat16, device="npu")
+        single_offsets = torch.tensor([0, 1], dtype=torch.int32, device="npu")
+        for request, (indices, slot) in enumerate((([0], 1), ([1, 2], 3))):
+            for pos, idx in enumerate(indices):
+                ops.gdp_decode_cache(
+                    q[idx : idx + 1],
+                    k[idx : idx + 1],
+                    v[idx : idx + 1],
+                    g[idx : idx + 1],
+                    beta[idx : idx + 1],
+                    reference_state,
+                    torch.tensor([slot], dtype=torch.int64, device="npu"),
+                    torch.tensor([pos], dtype=torch.int64, device="npu"),
+                    single_offsets,
+                    out=reference_out,
+                    out_rows=torch.tensor([idx], dtype=torch.int64, device="npu"),
+                )
+        torch.testing.assert_close(out[:tokens], reference_out)
+        torch.testing.assert_close(state, reference_state)
 
     def test_routed_experts_round_before_squaring(self):
         x = torch.linspace(-20, 20, 128).bfloat16()

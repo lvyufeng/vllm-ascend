@@ -145,6 +145,7 @@ class NanoGDP(MistralGDPAttention):
 
         conv_cache, weight = self._conv_state_and_weight()
         state_cache = self.kv_cache[1]
+        prefill = metadata.non_spec_prefill_metadata
         if num_decodes == num_tokens and conv_cache.size(2) == 3 and weight.size(1) == 4:
             # Pure decode: keep the conv/state caches on device and update
             # them in place in two fused Triton kernels.  The generic path
@@ -170,13 +171,73 @@ class NanoGDP(MistralGDPAttention):
                 output = torch.nn.functional.pad(output, (0, 0, 0, padding))
             return output
 
+        short_plan = getattr(prefill, "short_plan", None) if prefill is not None else None
+        if (
+            num_decodes == 0
+            and metadata.num_prefills > 0
+            and getattr(metadata, "num_spec_decodes", 0) == 0
+            and short_plan is not None
+            and conv_cache.size(2) == 3
+            and weight.size(1) == 4
+        ):
+            # Short prefills avoid padding every sequence to the chunked GDP
+            # kernel's block size; replay their tokens through the fused decode
+            # kernels while keeping the request states resident in the cache.
+            num_steps, step_tokens, step_slots, step_out_rows, step_offsets = short_plan
+            decode_weight = getattr(self, "_decode_conv_weight", None)
+            weight_t = decode_weight() if decode_weight is not None else weight.t().contiguous()
+            num_requests = step_slots.size(1)
+            raw_out = torch.empty(
+                (num_tokens + num_requests, self.local_v_heads, self.head_v_dim),
+                dtype=mixed.dtype,
+                device=mixed.device,
+            )
+            positions_view = positions[:num_tokens]
+            for step in range(num_steps):
+                tokens_t = step_tokens[step]
+                slots_t = step_slots[step]
+                out_rows_t = step_out_rows[step]
+                positions_t = positions_view.index_select(0, tokens_t)
+                mixed_t = mixed.index_select(0, tokens_t)
+                decay_t = decay.index_select(0, tokens_t)
+                beta_t = beta.index_select(0, tokens_t)
+                filtered_t = torch.empty_like(mixed_t)
+                gdp_decode_conv(
+                    conv_cache,
+                    mixed_t,
+                    weight_t,
+                    filtered_t,
+                    slots_t,
+                    positions_t,
+                    step_offsets,
+                )
+                q, k, v = self._split_qkv(filtered_t)
+                gdp_decode_cache(
+                    q,
+                    k,
+                    v,
+                    decay_t,
+                    beta_t,
+                    state_cache,
+                    slots_t,
+                    positions_t,
+                    step_offsets,
+                    out=raw_out,
+                    out_rows=out_rows_t,
+                )
+            output = raw_out[:num_tokens]
+            output, _ = self.o_proj(self.o_norm(output.flatten(1), gate))
+            padding = hidden_states.size(0) - num_tokens
+            if padding:
+                output = torch.nn.functional.pad(output, (0, 0, 0, padding))
+            return output
+
         history, state = read_decode_states(conv_cache, state_cache, slots, offsets)
         # Recycled slots can contain a previous request, even for one-token prompts.
         fresh = positions.index_select(0, offsets[:-1].long()) == 0
         history.masked_fill_(fresh[:, None, None], 0)
         state.masked_fill_(fresh[:, None, None, None], 0)
 
-        prefill = metadata.non_spec_prefill_metadata
         boundaries = prefill.chunk.cu_seqlens_host if metadata.num_prefills else ()
         filtered = batch_causal_conv(mixed, history, weight, num_decodes, boundaries)
         q, k, v = self._split_qkv(filtered)
