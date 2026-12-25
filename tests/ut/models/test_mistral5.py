@@ -242,6 +242,8 @@ class TestMistral5Nano(unittest.TestCase):
             o_proj=lambda x: (x, None),
         )
         layer._prefill = attention.NanoGDP._prefill.__get__(layer)
+        layer._forward_non_spec = attention.NanoGDP._forward_non_spec.__get__(layer)
+        layer._forward_mixed_spec = attention.NanoGDP._forward_mixed_spec.__get__(layer)
 
         def run(start, end, slot):
             decode = int(end - start == 1)
@@ -507,6 +509,52 @@ class TestMistral5Nano(unittest.TestCase):
                 )
         torch.testing.assert_close(out[:tokens], reference_out)
         torch.testing.assert_close(state, reference_state)
+
+    def test_gdp_spec_cache_rolls_window_states(self):
+        if not hasattr(torch, "npu") or not torch.npu.is_available():
+            self.skipTest("requires an Ascend NPU")
+        ops = self._import_nano("ops")
+        torch.manual_seed(5)
+        heads, key_dim, value_dim, householder = 2, 8, 4, 2
+        tokens, slots_count = 6, 9
+        q = torch.randn(tokens, heads, key_dim, dtype=torch.bfloat16, device="npu")
+        k = torch.randn(tokens, heads, householder, key_dim, dtype=torch.bfloat16, device="npu")
+        v = torch.randn(tokens, heads, householder, value_dim, dtype=torch.bfloat16, device="npu")
+        g = torch.randn(tokens, heads, dtype=torch.float32, device="npu")
+        beta = torch.randn(tokens, heads, householder, dtype=torch.float32, device="npu")
+        initial = torch.randn(slots_count, heads, value_dim, key_dim, dtype=torch.float32, device="npu")
+        # Slot 0 is the null state page and must stay untouched.
+        state_indices = torch.tensor(
+            [[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.int32, device="npu"
+        )
+        query_start_loc = torch.tensor([0, 4, 6], dtype=torch.int32, device="npu")
+        accepted = torch.tensor([1, 2], dtype=torch.int32, device="npu")
+        state = initial.clone()
+        out = ops.gdp_spec_cache(
+            q, k, v, g, beta, state, state_indices, query_start_loc, accepted
+        )
+
+        reference_state = initial.clone()
+        reference_out = torch.empty_like(out)
+        for request, (start, end) in enumerate(((0, 4), (4, 6))):
+            initial_slot = int(state_indices[request, int(accepted[request].item()) - 1].item())
+            running = initial[initial_slot : initial_slot + 1].clone()
+            for token in range(start, end):
+                token_out, running = ops._gdp_decode_ref(
+                    q[token : token + 1],
+                    k[token : token + 1],
+                    v[token : token + 1],
+                    g[token : token + 1],
+                    beta[token : token + 1],
+                    running,
+                )
+                reference_out[token : token + 1] = token_out
+                slot = int(state_indices[request, token - start].item())
+                reference_state[slot] = running[0]
+        torch.testing.assert_close(out, reference_out)
+        torch.testing.assert_close(state, reference_state, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(state[0], initial[0])
+        torch.testing.assert_close(state[7:], initial[7:])
 
     def test_routed_experts_round_before_squaring(self):
         x = torch.linspace(-20, 20, 128).bfloat16()

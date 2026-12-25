@@ -110,6 +110,11 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             max_num_tokens=self.max_num_tokens,
             device=device,
         )
+        # Accepted sequence lengths before this propose's draft decode steps.
+        # MTP/GQA draft attention is built on the draft input buffers, whose
+        # lengths exclude rejected target tokens; the target's CPU upper bound
+        # includes them, so keep the accepted lengths separately.
+        self._draft_base_seq_lens_np = np.zeros(self.max_num_reqs, dtype=np.int32)
 
         # add more attributes for `input_buffers` in graph mode
         cudagraph_mode = self.vllm_config.compilation_config.cudagraph_mode
@@ -301,6 +306,22 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         """
         self.input_batch = input_batch
         self._eplb_dummy_run = dummy_run
+        num_reqs = int(getattr(input_batch, "num_reqs", 0))
+        base_seq_lens = getattr(self, "_draft_base_seq_lens_np", None)
+        capacity = max(int(getattr(self, "max_num_reqs", 0)), num_reqs)
+        if base_seq_lens is None or base_seq_lens.shape[0] < capacity:
+            base_seq_lens = np.zeros(capacity, dtype=np.int32)
+            self._draft_base_seq_lens_np = base_seq_lens
+        base_seq_lens.fill(0)
+        if num_reqs:
+            target_buffers = getattr(self, "target_input_buffers", None)
+            target_lens = getattr(target_buffers, "seq_lens_cpu", None) if target_buffers is not None else None
+            if isinstance(target_lens, torch.Tensor):
+                target_np = target_lens[:num_reqs].detach().cpu().numpy()
+                rejected_np = num_rejected[:num_reqs].to("cpu", non_blocking=False).numpy()
+                base_seq_lens[:num_reqs] = np.maximum(
+                    target_np.astype(np.int32) - rejected_np.astype(np.int32), 0
+                )
         # PCP can change the draft prefill token layout and uniform decode
         # shape. Negotiate its DP agreement instead of reusing the target's.
         sync_state = None if self.pcp_manager is not None else dp_sync_state
@@ -831,9 +852,15 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         query_start_loc = list(range(1, num_reqs_padded + 1))
         fia_params: list[dict[str, Any]] = []
         for step in range(1, self.num_speculative_steps):
-            seq_lens = [
-                min(int(seq_len) + step, self.max_model_len) for seq_len in self.input_batch.seq_lens_np[:num_reqs]
-            ]
+            base_seq_lens = getattr(self, "_draft_base_seq_lens_np", None)
+            if base_seq_lens is None:
+                seq_lens_np = getattr(self.input_batch, "seq_lens_np", None)
+                if seq_lens_np is not None:
+                    seq_lens = [min(int(seq_len) + step, self.max_model_len) for seq_len in seq_lens_np[:num_reqs]]
+                else:
+                    seq_lens = [min(step, self.max_model_len)] * num_reqs
+            else:
+                seq_lens = [min(int(base_seq_lens[i]) + step, self.max_model_len) for i in range(num_reqs)]
             seq_lens.extend([0] * (num_reqs_padded - num_reqs))
             for layer_name in self.draft_attn_layer_names:
                 fia_params.append(
@@ -889,7 +916,12 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         # to avoid extra sync overhead, `v2` is currently aligned with NPU `v1` only
 
         # follows the logic in `prepare_eagle_decode` and `update_eagle_inputs`
-        next_seqs_cpu = torch.clamp(seq_lens_cpu[:num_reqs_padded] + step, max=self.max_model_len)
+        base_seq_lens = getattr(self, "_draft_base_seq_lens_np", None)
+        if not self.use_dcp and base_seq_lens is not None:
+            base = torch.from_numpy(base_seq_lens[:num_reqs_padded].copy()).to(torch.int32)
+            next_seqs_cpu = torch.clamp(base + step, max=self.max_model_len)
+        else:
+            next_seqs_cpu = torch.clamp(seq_lens_cpu[:num_reqs_padded] + step, max=self.max_model_len)
         next_seqs_cpu[num_reqs:].fill_(0)
         return next_seqs_cpu
 

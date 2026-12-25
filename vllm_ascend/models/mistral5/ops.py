@@ -601,6 +601,203 @@ def gdp_decode_cache(
     return out
 
 
+@triton.jit
+def _gdp_decode_cache_spec_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    g_ptr,
+    beta_ptr,
+    state_cache_ptr,
+    out_ptr,
+    state_indices_ptr,
+    qsl_ptr,
+    accepted_ptr,
+    stride_qr,
+    stride_qh,
+    stride_kr,
+    stride_kh,
+    stride_ks,
+    stride_vr,
+    stride_vh,
+    stride_vs,
+    stride_gr,
+    stride_gh,
+    stride_br,
+    stride_bh,
+    stride_bs,
+    stride_sc0,
+    stride_sc1,
+    stride_sc2,
+    stride_sc3,
+    stride_or,
+    stride_oh,
+    stride_si0,
+    stride_si1,
+    num_slots,
+    scale,
+    HEADS: tl.constexpr,
+    HOUSEHOLDER: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    MAX_TOKENS: tl.constexpr,
+):
+    """Multi-token GDP verify rolling the FP32 state across accepted slots."""
+    num_v_tiles = tl.cdiv(V, BV)
+    pid = tl.program_id(0)
+    pid_v = pid % num_v_tiles
+    pid_rh = pid // num_v_tiles
+    r = pid_rh // HEADS
+    h = pid_rh % HEADS
+    offs_k = tl.arange(0, BK)
+    offs_v = pid_v * BV + tl.arange(0, BV)
+    mask_k = offs_k < K
+    mask_v = offs_v < V
+    mask_h = mask_v[:, None] & mask_k[None, :]
+
+    start = tl.load(qsl_ptr + r).to(tl.int64)
+    end = tl.load(qsl_ptr + r + 1).to(tl.int64)
+    win_len = end - start
+    acc = tl.load(accepted_ptr + r).to(tl.int64)
+    read_col = tl.maximum(acc - 1, 0)
+    in_slot = tl.load(state_indices_ptr + r * stride_si0 + read_col * stride_si1).to(tl.int64)
+    active = (win_len > 0) & (in_slot > 0) & (in_slot < num_slots)
+    safe_in = tl.where(active, in_slot, 0)
+    base_ptrs = (
+        state_cache_ptr
+        + safe_in * stride_sc0
+        + h * stride_sc1
+        + offs_v[:, None] * stride_sc2
+        + offs_k[None, :] * stride_sc3
+    )
+    b_h = tl.load(base_ptrs, mask=mask_h & active, other=0.0).to(tl.float32)
+    for tt in tl.static_range(MAX_TOKENS):
+        valid = tt < win_len
+        row = start + tt
+        safe_row = tl.where(valid, row, 0)
+        tok_active = active & valid
+        g = tl.load(g_ptr + safe_row * stride_gr + h * stride_gh, mask=valid, other=0.0).to(tl.float32)
+        b_h = b_h * tl.exp(g)
+        k_ptrs = k_ptr + safe_row * stride_kr + h * stride_kh + offs_k
+        v_ptrs = v_ptr + safe_row * stride_vr + h * stride_vh + offs_v
+        beta_ptrs = beta_ptr + safe_row * stride_br + h * stride_bh
+        for step in tl.static_range(HOUSEHOLDER):
+            b_k = tl.load(k_ptrs + step * stride_ks, mask=mask_k & valid, other=0.0).to(tl.float32)
+            b_k = b_k * tl.rsqrt(tl.sum(b_k * b_k, axis=0) + 1e-6)
+            b_v = tl.load(v_ptrs + step * stride_vs, mask=mask_v & valid, other=0.0).to(tl.float32)
+            b_beta = tl.load(beta_ptrs + step * stride_bs, mask=valid, other=0.0).to(tl.float32)
+            prediction = tl.sum(b_h * b_k[None, :], axis=1)
+            b_v = (b_v - prediction) * b_beta
+            b_h = b_h + b_v[:, None] * b_k[None, :]
+        b_q = tl.load(q_ptr + safe_row * stride_qr + h * stride_qh + offs_k, mask=mask_k & valid, other=0.0).to(tl.float32)
+        b_q = b_q * tl.rsqrt(tl.sum(b_q * b_q, axis=0) + 1e-6)
+        b_o = tl.sum(b_h * b_q[None, :], axis=1) * scale
+        b_o = tl.where(tok_active, b_o, 0.0)
+        tl.store(
+            out_ptr + safe_row * stride_or + h * stride_oh + offs_v,
+            b_o.to(out_ptr.dtype.element_ty),
+            mask=mask_v & valid,
+        )
+        out_slot = tl.load(
+            state_indices_ptr + r * stride_si0 + tt * stride_si1, mask=valid, other=0
+        ).to(tl.int64)
+        write_active = tok_active & (out_slot > 0) & (out_slot < num_slots)
+        safe_out = tl.where(write_active, out_slot, 0)
+        out_ptrs = (
+            state_cache_ptr
+            + safe_out * stride_sc0
+            + h * stride_sc1
+            + offs_v[:, None] * stride_sc2
+            + offs_k[None, :] * stride_sc3
+        )
+        tl.store(
+            out_ptrs,
+            b_h.to(state_cache_ptr.dtype.element_ty),
+            mask=mask_h & write_active,
+        )
+
+
+def gdp_spec_cache(
+    q,
+    k,
+    v,
+    log_decay,
+    beta,
+    state_cache,
+    state_indices,
+    query_start_loc,
+    num_accepted_tokens,
+    *,
+    out=None,
+):
+    """Verify speculative GDP windows and update per-token state slots."""
+    tokens, heads, key_dim = q.size(0), q.size(1), q.size(-1)
+    value_dim = v.size(-1)
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+    if k.stride(-1) != 1:
+        k = k.contiguous()
+    if v.stride(-1) != 1:
+        v = v.contiguous()
+    log_decay = log_decay.contiguous()
+    beta = beta.contiguous()
+    state_indices = state_indices.contiguous()
+    query_start_loc = query_start_loc.contiguous()
+    num_accepted_tokens = num_accepted_tokens.contiguous()
+    if out is None:
+        out = torch.empty((tokens, heads, value_dim), dtype=q.dtype, device=q.device)
+    num_windows = query_start_loc.numel() - 1
+    max_tokens = state_indices.size(1)
+    bk = triton.next_power_of_2(key_dim)
+    bv = min(64, triton.next_power_of_2(value_dim))
+    grid = (num_windows * heads * triton.cdiv(value_dim, bv),)
+    _gdp_decode_cache_spec_kernel[grid](
+        q,
+        k,
+        v,
+        log_decay,
+        beta,
+        state_cache,
+        out,
+        state_indices,
+        query_start_loc,
+        num_accepted_tokens,
+        q.stride(0),
+        q.stride(1),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        log_decay.stride(0),
+        log_decay.stride(1),
+        beta.stride(0),
+        beta.stride(1),
+        beta.stride(2),
+        state_cache.stride(0),
+        state_cache.stride(1),
+        state_cache.stride(2),
+        state_cache.stride(3),
+        out.stride(0),
+        out.stride(1),
+        state_indices.stride(0),
+        state_indices.stride(1),
+        state_cache.size(0),
+        key_dim**-0.5,
+        HEADS=heads,
+        HOUSEHOLDER=k.size(2),
+        K=key_dim,
+        V=value_dim,
+        BK=bk,
+        BV=bv,
+        MAX_TOKENS=max_tokens,
+    )
+    return out
+
+
 def write_decode_states(conv_cache, state_cache, history, state, slots, offsets):
     """Skip zero-length graph rows and the null blocks used during capture."""
     destinations = slots.masked_fill(slots == NULL_BLOCK_ID, PAD_SLOT_ID)

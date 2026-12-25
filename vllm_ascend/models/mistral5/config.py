@@ -38,8 +38,18 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config):
         cache = vllm_config.cache_config
         parallel = vllm_config.parallel_config
-        if cache.enable_prefix_caching or vllm_config.speculative_config:
-            raise ValueError("Nano requires --no-enable-prefix-caching and speculation disabled")
+        spec = vllm_config.speculative_config
+        if spec is not None:
+            method = getattr(spec, "method", None)
+            method = getattr(method, "value", method)
+            draft_cfg = getattr(spec, "draft_model_config", None)
+            archs = getattr(draft_cfg, "architectures", None) or getattr(
+                getattr(draft_cfg, "hf_config", None), "architectures", None
+            ) or []
+            if str(method).lower() != "mtp" or "Mistral5MTP" not in archs:
+                raise ValueError("Nano only supports --speculative-config method=mtp with a Mistral5MTP draft")
+        if cache.enable_prefix_caching:
+            raise ValueError("Nano requires --no-enable-prefix-caching")
         if (
             cache.cache_dtype not in ("auto", "bfloat16")
             or cache.mamba_cache_dtype not in ("auto", "bfloat16")
@@ -75,3 +85,6 @@ def register_mistral5_config():
 
     for task in ("CausalLM", "ConditionalGeneration"):
         register_model_config(f"Mistral5For{task}", Mistral5NanoConfig)
+    from .mtp import Mistral5MTPConfig
+
+    register_model_config("Mistral5MTP", Mistral5MTPConfig)

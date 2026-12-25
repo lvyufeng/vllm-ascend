@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+from copy import copy
 from itertools import accumulate
 
 import torch
@@ -22,6 +23,7 @@ from .ops import (
     gdp_decode_cache,
     gdp_decode_conv,
     gdp_gates,
+    gdp_spec_cache,
     read_decode_states,
     write_decode_states,
 )
@@ -177,6 +179,42 @@ class NanoGDP(MistralGDPAttention):
                 raise RuntimeError(f"Missing GDP attention metadata for {self.prefix}")
             return self._profile_prefill(hidden_states) if hidden_states.size(0) else torch.zeros_like(hidden_states)
 
+        num_spec_decodes = getattr(metadata, "num_spec_decodes", 0)
+        if num_spec_decodes:
+            if metadata.num_decodes or metadata.num_prefills:
+                return self._forward_mixed_spec(metadata, positions, hidden_states, qkv_gate_input)
+            return self._forward_spec(metadata, hidden_states, qkv_gate_input)
+        return self._forward_non_spec(metadata, positions, hidden_states, qkv_gate_input)
+
+    def _forward_mixed_spec(self, metadata, positions, hidden_states, qkv_gate_input):
+        spec_idx = getattr(metadata, "spec_token_indx", None)
+        non_spec_idx = getattr(metadata, "non_spec_token_indx", None)
+        if spec_idx is None or non_spec_idx is None:
+            raise NotImplementedError("Nano GDP mixed speculative batch is missing token indices")
+        spec_idx = spec_idx.to(device=hidden_states.device, dtype=torch.long)
+        non_spec_idx = non_spec_idx.to(device=hidden_states.device, dtype=torch.long)
+        output = torch.zeros_like(hidden_states)
+        if spec_idx.numel():
+            spec_meta = copy(metadata)
+            spec_meta.num_actual_tokens = int(spec_idx.numel())
+            spec_hidden = hidden_states.index_select(0, spec_idx)
+            spec_qkv = qkv_gate_input.index_select(0, spec_idx) if qkv_gate_input is not None else None
+            output.index_copy_(0, spec_idx, self._forward_spec(spec_meta, spec_hidden, spec_qkv))
+        if non_spec_idx.numel():
+            non_spec_meta = copy(metadata)
+            non_spec_meta.num_spec_decodes = 0
+            non_spec_meta.num_actual_tokens = int(non_spec_idx.numel())
+            non_spec_hidden = hidden_states.index_select(0, non_spec_idx)
+            non_spec_qkv = qkv_gate_input.index_select(0, non_spec_idx) if qkv_gate_input is not None else None
+            non_spec_positions = positions.index_select(0, non_spec_idx) if positions is not None else positions
+            output.index_copy_(
+                0,
+                non_spec_idx,
+                self._forward_non_spec(non_spec_meta, non_spec_positions, non_spec_hidden, non_spec_qkv),
+            )
+        return output
+
+    def _forward_non_spec(self, metadata, positions, hidden_states, qkv_gate_input):
         num_decodes = metadata.num_decodes
         if metadata.num_decode_tokens != num_decodes:
             raise ValueError("Nano GDP expects one token per decode request")
@@ -190,6 +228,7 @@ class NanoGDP(MistralGDPAttention):
         mixed, gate, decay, beta = self._project(hidden_states[:num_tokens], qkv_gate_input)
 
         conv_cache, weight = self._conv_state_and_weight()
+        conv_cache = conv_cache[..., :3]
         state_cache = self.kv_cache[1]
         prefill = metadata.non_spec_prefill_metadata
         if num_decodes == num_tokens and conv_cache.size(2) == 3 and weight.size(1) == 4:
@@ -311,6 +350,63 @@ class NanoGDP(MistralGDPAttention):
             output = torch.nn.functional.pad(output, (0, 0, 0, padding))
         return output
 
+    def _forward_spec(self, metadata, hidden_states, qkv_gate_input):
+        from fla_npu.ops.ascendc import causal_conv1d_update
+
+        num_tokens = metadata.num_actual_tokens
+        if not num_tokens:
+            return torch.zeros_like(hidden_states)
+        if qkv_gate_input is not None:
+            qkv_gate_input = qkv_gate_input[:num_tokens]
+        mixed, gate, decay, beta = self._project(hidden_states[:num_tokens], qkv_gate_input)
+
+        conv_cache, _ = self._conv_state_and_weight()
+        raw_conv_cache = conv_cache.transpose(1, 2)
+        state_cache = self.kv_cache[1]
+        num_windows = metadata.num_spec_decodes
+        state_indices = metadata.spec_state_indices_tensor[:num_windows].contiguous()
+        query_start_loc = metadata.spec_query_start_loc[: num_windows + 1].contiguous()
+        accepted = metadata.num_accepted_tokens[:num_windows].contiguous()
+        weight_t = self._decode_conv_weight()
+        conv_out = torch.empty_like(mixed)
+        conv_out = causal_conv1d_update(
+            mixed,
+            raw_conv_cache,
+            weight_t,
+            None,
+            "silu",
+            conv_state_indices=state_indices[:, 0].to(torch.int32).contiguous(),
+            num_accepted_tokens=accepted.to(torch.int32).contiguous(),
+            query_start_loc=query_start_loc.to(torch.int32).contiguous(),
+            max_query_len=state_indices.size(1),
+            null_block_id=0,
+            validate_data=False,
+            out=conv_out,
+        )
+        q, k, v = self._split_qkv(conv_out)
+        raw_out = torch.empty(
+            (num_tokens, self.local_v_heads, self.head_v_dim),
+            dtype=mixed.dtype,
+            device=mixed.device,
+        )
+        gdp_spec_cache(
+            q,
+            k,
+            v,
+            decay,
+            beta,
+            state_cache,
+            state_indices,
+            query_start_loc,
+            accepted,
+            out=raw_out,
+        )
+        output, _ = self.o_proj(self.o_norm(raw_out.flatten(1), gate))
+        padding = hidden_states.size(0) - num_tokens
+        if padding:
+            output = torch.nn.functional.pad(output, (0, 0, 0, padding))
+        return output
+
 
 class NanoMQA(nn.Module):
     """Within the indexer's top-k budget every causal key is visible."""
@@ -349,5 +445,6 @@ class NanoMQA(nn.Module):
     def forward(self, hidden_states, *, normed_hidden_states=None):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split(self.sizes, dim=-1)
-        output, _ = self.o_proj(self.attn(q, k, v))
+        attn_out = self.attn(q, k, v)
+        output, _ = self.o_proj(attn_out)
         return output

@@ -60,6 +60,9 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
 
     @torch.no_grad()
     def load_weights(self, weights):
+        from .mtp import cache_mtp_weight, clear_mtp_weight_cache
+
+        clear_mtp_weight_cache()
         blocks = blocks_of_sublayers(self.config.hybrid_layer_pattern)
         rank = get_tensor_model_parallel_rank()
         tp_size = get_tensor_model_parallel_world_size()
@@ -72,6 +75,9 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
             nonlocal pending_bytes
             seen = set()
             for raw_name, tensor in weights:
+                if raw_name.startswith("mtp_"):
+                    cache_mtp_weight(raw_name, tensor)
+                    continue
                 name = mistral5.map_mistral5_weight_name(raw_name, blocks)
                 if name is None or ".indexer." in name or name.endswith((".qscale_weight", ".qscale_act")):
                     continue
