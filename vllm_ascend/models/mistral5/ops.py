@@ -688,7 +688,7 @@ def route_tokens(x, ids, num_experts):
 
 
 @triton.jit
-def _route_single_token_kernel(
+def _route_single_token_separate_kernel(
     ids_ptr,
     order_ptr,
     ends_ptr,
@@ -719,13 +719,69 @@ def _route_single_token_kernel(
     tl.store(ends_ptr + offs_e, ends.to(tl.int64), mask=offs_e < NUM_EXPERTS)
 
 
+@triton.jit
+def _route_single_token_fused_kernel(
+    ids_ptr,
+    order_ptr,
+    ends_ptr,
+    x_ptr,
+    grouped_ptr,
+    hidden,
+    TOPK: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    K_BLOCK: tl.constexpr,
+    E_BLOCK: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Program 0 builds order/ends; program 1 expands the single token."""
+    pid = tl.program_id(0)
+    if pid == 0:
+        offs_k = tl.arange(0, K_BLOCK)
+        mask_k = offs_k < TOPK
+        ids = tl.maximum(tl.load(ids_ptr + offs_k, mask=mask_k, other=0).to(tl.int32), 0)
+        j = tl.arange(0, K_BLOCK)
+        mask_j = j < TOPK
+        less = (ids[None, :] < ids[:, None]) | ((ids[None, :] == ids[:, None]) & (j[None, :] < offs_k[:, None]))
+        rank = tl.sum((less & mask_k[:, None] & mask_j[None, :]).to(tl.int32), axis=1)
+        tl.store(order_ptr + rank, offs_k.to(tl.int64), mask=mask_k)
+        offs_e = tl.arange(0, E_BLOCK)
+        counts = tl.sum(((offs_e[None, :] == ids[:, None]) & mask_k[:, None]).to(tl.int32), axis=0)
+        ends = tl.cumsum(counts, axis=0)
+        tl.store(ends_ptr + offs_e, ends.to(tl.int64), mask=offs_e < NUM_EXPERTS)
+    else:
+        offs = tl.arange(0, BLOCK_H)
+        mask = offs < hidden
+        value = tl.load(x_ptr + offs, mask=mask, other=0.0)
+        for k in tl.static_range(TOPK):
+            tl.store(grouped_ptr + k * hidden + offs, value, mask=mask)
+
+
 def _route_single_token(x, ids, num_experts, top_k):
     ids = ids.reshape(-1).contiguous()
     order = torch.empty(top_k, dtype=torch.int64, device=x.device)
     ends = torch.empty(num_experts, dtype=torch.int64, device=x.device)
     k_block = max(triton.next_power_of_2(top_k), 2)
     e_block = triton.next_power_of_2(num_experts)
-    _route_single_token_kernel[(1,)](
+    hidden = x.size(1)
+    if 0 < hidden <= 2048:
+        if not x.is_contiguous():
+            x = x.contiguous()
+        grouped = torch.empty((top_k, hidden), dtype=x.dtype, device=x.device)
+        _route_single_token_fused_kernel[(2,)](
+            ids,
+            order,
+            ends,
+            x,
+            grouped,
+            hidden,
+            TOPK=top_k,
+            NUM_EXPERTS=num_experts,
+            K_BLOCK=k_block,
+            E_BLOCK=e_block,
+            BLOCK_H=triton.next_power_of_2(hidden),
+        )
+        return grouped, order, ends
+    _route_single_token_separate_kernel[(1,)](
         ids,
         order,
         ends,
@@ -737,7 +793,7 @@ def _route_single_token(x, ids, num_experts, top_k):
     return x.expand(top_k, -1).contiguous(), order, ends
 
 
-_ROUTE_MULTI_MAX_TOKENS = 64
+_ROUTE_MULTI_MAX_TOKENS = 128
 
 
 @triton.jit

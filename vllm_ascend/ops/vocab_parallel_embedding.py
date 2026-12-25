@@ -658,6 +658,20 @@ class AscendLogitsProcessor(LogitsProcessor):
             logits = projection_hook(lm_head, hidden_states, self.head_dtype)
             if logits is not None:
                 return logits
+        if (
+            self.head_dtype == torch.float32
+            and hidden_states.device.type == "npu"
+            and embedding_bias is None
+            and isinstance(
+                lm_head.quant_method,
+                (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
+            )
+            and getattr(lm_head, "weight", None) is not None
+            and lm_head.weight.dtype == torch.bfloat16
+        ):
+            flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+            logits = torch.mm(flat, lm_head.weight.t(), out_dtype=torch.float32)
+            return logits.reshape(*hidden_states.shape[:-1], -1)
         return super()._apply_head(lm_head, hidden_states, embedding_bias)
 
     def _get_logits(

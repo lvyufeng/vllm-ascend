@@ -144,4 +144,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
             prepare_conv_weight = getattr(module, "_prepare_decode_conv_weight", None)
             if prepare_conv_weight is not None:
                 prepare_conv_weight()
+            prepare_proj_weight = getattr(module, "_prepare_fused_proj_weight", None)
+            if prepare_proj_weight is not None:
+                prepare_proj_weight()
         return loaded

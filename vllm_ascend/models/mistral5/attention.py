@@ -93,11 +93,21 @@ class NanoGDP(MistralGDPAttention):
         return output
 
     def _project(self, hidden_states, qkv_gate_input=None):
-        projected, _ = self.wqkv_gate(hidden_states if qkv_gate_input is None else qkv_gate_input)
+        fused = None
+        fused_getter = getattr(self, "_fused_proj_weight_or_none", None)
+        if qkv_gate_input is None and fused_getter is not None:
+            fused = fused_getter()
+        if fused is not None:
+            combined = torch.nn.functional.linear(hidden_states, fused)
+            projected, decay_beta = combined.split(
+                (self.wqkv_gate.weight.size(0), self.w_decay_beta.weight.size(0)), dim=-1
+            )
+        else:
+            projected, _ = self.wqkv_gate(hidden_states if qkv_gate_input is None else qkv_gate_input)
+            decay_beta, _ = self.w_decay_beta(hidden_states)
         mixed, gate = projected.split(
             [(self.q_dim + self.k_dim + self.v_dim) // self.tp_size, self.output_dim // self.tp_size], dim=-1
         )
-        decay_beta, _ = self.w_decay_beta(hidden_states)
         decay, beta = gdp_gates(
             decay_beta,
             self.A_log,
@@ -107,6 +117,42 @@ class NanoGDP(MistralGDPAttention):
             self.decay_lower_bound,
         )
         return mixed, gate, decay, beta
+
+    def _prepare_fused_proj_weight(self):
+        self._fused_proj_weight = None
+        wq = getattr(self.wqkv_gate, "weight", None)
+        wd = getattr(self.w_decay_beta, "weight", None)
+        if (
+            isinstance(wq, torch.Tensor)
+            and isinstance(wd, torch.Tensor)
+            and wq.dtype == torch.bfloat16
+            and wd.dtype == torch.bfloat16
+            and wq.ndim == 2
+            and wd.ndim == 2
+            and wq.size(1) == wd.size(1)
+            and wq.is_contiguous()
+            and wd.is_contiguous()
+            and getattr(self.wqkv_gate, "bias", None) is None
+            and getattr(self.w_decay_beta, "bias", None) is None
+        ):
+            self._fused_proj_weight = torch.cat((wq.detach(), wd.detach()), dim=0).contiguous()
+
+    def _fused_proj_weight_or_none(self):
+        fused = getattr(self, "_fused_proj_weight", None)
+        wq = self.wqkv_gate.weight
+        wd = self.w_decay_beta.weight
+        if (
+            fused is None
+            or fused.device != wq.device
+            or fused.dtype != wq.dtype
+            or fused.shape != (wq.size(0) + wd.size(0), wq.size(1))
+        ):
+            self._prepare_fused_proj_weight()
+            fused = getattr(self, "_fused_proj_weight", None)
+            if fused is not None and fused.device != wq.device:
+                self._fused_proj_weight = fused.to(wq.device)
+                fused = self._fused_proj_weight
+        return fused
 
     def _prepare_decode_conv_weight(self):
         self._conv_weight_t = self.conv1d.weight.detach().t().contiguous()
