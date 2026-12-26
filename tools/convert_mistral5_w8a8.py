@@ -40,6 +40,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
+# ``python tools/convert_mistral5_w8a8.py`` puts ``tools/`` at sys.path[0];
+# this repository has a ``tools/bisect`` package that would otherwise shadow
+# the standard-library ``bisect`` module imported by ``torch``.
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if sys.path and Path(sys.path[0]).resolve() == _SCRIPT_DIR:
+    del sys.path[0]
+
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
