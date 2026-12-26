@@ -36,15 +36,20 @@ DEFAULT_RESTART_WINDOW = 1800.0
 DEFAULT_STABLE_SECONDS = 600.0
 DEFAULT_POLL_INTERVAL = 1.0
 DEFAULT_STOP_TIMEOUT = 180.0
+DEFAULT_REAP_TIMEOUT = 30.0
+DEFAULT_MAX_DESCENDANTS = 64
 
 _LOG_FIELDS = frozenset(
     {
         "attempt",
+        "count",
         "delay",
         "detail",
+        "name",
         "pid",
         "reason",
         "restarts",
+        "signal",
         "state",
         "supervisor_pid",
         "window",
@@ -132,6 +137,57 @@ def owned_supervisor(record: dict) -> psutil.Process | None:
         return None
 
 
+def collect_descendants(proc: psutil.Process, limit: int = DEFAULT_MAX_DESCENDANTS) -> list[dict]:
+    """Snapshot identity of the server's descendants, never selected by name."""
+    records: list[dict] = []
+    if limit <= 0:
+        return records
+    try:
+        children = proc.children(recursive=True)
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return records
+    for child in children:
+        if len(records) >= limit:
+            break
+        if child.pid in (os.getpid(), proc.pid):
+            continue
+        try:
+            if child.status() == psutil.STATUS_ZOMBIE:
+                continue
+            records.append(
+                {
+                    "pid": child.pid,
+                    "created": child.create_time(),
+                    "name": child.name(),
+                    "cmdline": child.cmdline(),
+                }
+            )
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return records
+
+
+def _descendant_process(entry: dict) -> tuple[psutil.Process | None, str]:
+    """Return the recorded descendant only if its full identity still matches."""
+    if not isinstance(entry, dict):
+        return None, "identity"
+    try:
+        proc = psutil.Process(entry["pid"])
+        if proc.status() == psutil.STATUS_ZOMBIE:
+            return None, "exited"
+        if proc.create_time() != entry["created"]:
+            return None, "identity"
+        if proc.name() != entry["name"]:
+            return None, "identity"
+        if proc.cmdline() != entry["cmdline"]:
+            return None, "identity"
+        return proc, "ok"
+    except psutil.NoSuchProcess:
+        return None, "exited"
+    except (psutil.AccessDenied, KeyError, TypeError):
+        return None, "identity"
+
+
 def restart_delay(consecutive: int, base: float, maximum: float) -> float:
     """Exponential backoff with a hard ceiling; the first retry waits ``base``."""
     return min(maximum, base * (2 ** min(consecutive, 32)))
@@ -189,7 +245,12 @@ class Supervisor:
         restart_window: float = DEFAULT_RESTART_WINDOW,
         stable_seconds: float = DEFAULT_STABLE_SECONDS,
         poll_interval: float = DEFAULT_POLL_INTERVAL,
+        orphan_timeout: float = DEFAULT_REAP_TIMEOUT,
+        max_descendants: int = DEFAULT_MAX_DESCENDANTS,
+        orphan_poll_interval: float = 0.1,
         now=time.monotonic,
+        orphan_now=time.monotonic,
+        orphan_sleep=time.sleep,
         wait=None,
         identity_fn=current_identity,
         existing_supervisor_fn=owned_supervisor,
@@ -207,13 +268,19 @@ class Supervisor:
         self.restart_window = restart_window
         self.stable_seconds = stable_seconds
         self.poll_interval = poll_interval
+        self.orphan_timeout = orphan_timeout
+        self.max_descendants = max_descendants
+        self.orphan_poll_interval = orphan_poll_interval
         self._now = now
+        self._orphan_now = orphan_now
+        self._orphan_sleep = orphan_sleep
         self._wait_fn = wait
         self._identity = identity_fn
         self._existing_supervisor = existing_supervisor_fn
         self._stop_event = threading.Event()
         self._stop_requested = False
         self._claimed = False
+        self._record: dict = {}
 
     def request_stop(self) -> None:
         self._stop_requested = True
@@ -236,17 +303,27 @@ class Supervisor:
         with (self.root / "control.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             record = _read_record(self.supervisor_state)
+            pending: list[dict] = []
             if record:
                 existing = self._existing_supervisor(record)
                 if existing is not None:
                     raise SupervisorError(f"Supervisor already running: PID {existing.pid}")
-            _write_record(self.supervisor_state, self._identity())
+                if isinstance(record.get("descendants"), list):
+                    pending = record["descendants"]
+            new_record = self._identity()
+            new_record["descendants"] = pending
+            _write_record(self.supervisor_state, new_record)
+            self._record = new_record
             self._claimed = True
 
     def _release(self) -> None:
         if not self._claimed:
             return
         self._claimed = False
+        if self._record.get("descendants"):
+            # Keep the record so the next supervisor can reap any orphan that
+            # could not be cleaned up before this one exited.
+            return
         try:
             record = _read_record(self.supervisor_state)
             if record.get("pid") == os.getpid():
@@ -254,7 +331,132 @@ class Supervisor:
         except (OSError, SupervisorError):
             pass
 
-    def _launch(self) -> dict | None:
+    def _set_descendants(self, records: list[dict]) -> None:
+        unique: dict[int, dict] = {}
+        for record in records:
+            if isinstance(record, dict) and isinstance(record.get("pid"), int):
+                unique.setdefault(
+                    record["pid"],
+                    {
+                        "pid": record["pid"],
+                        "created": record.get("created"),
+                        "name": record.get("name"),
+                        "cmdline": record.get("cmdline"),
+                    },
+                )
+        ordered = sorted(unique.values(), key=lambda item: item["pid"])
+        if ordered == self._record.get("descendants", []):
+            return
+        if not self._record:
+            self._record["descendants"] = ordered
+            return
+        self._record["descendants"] = ordered
+        if self._claimed:
+            try:
+                _write_record(self.supervisor_state, self._record)
+            except OSError as error:
+                self._log("state_write_failed", detail=str(error))
+
+    def _refresh_descendants(self, proc) -> None:
+        try:
+            records = collect_descendants(proc, self.max_descendants)
+        except (AttributeError, TypeError, OSError):
+            return
+        self._set_descendants(records)
+
+    def _orphan_alive(self, proc) -> bool:
+        try:
+            if not proc.is_running():
+                return False
+            return proc.status() != psutil.STATUS_ZOMBIE
+        except (psutil.NoSuchProcess, ProcessLookupError):
+            return False
+        except (psutil.AccessDenied, OSError):
+            return True
+
+    def _wait_orphans(self, tracked: list[tuple[dict, object]], timeout: float) -> list[tuple[dict, object]]:
+        if not tracked:
+            return []
+        deadline = self._orphan_now() + max(0.0, timeout)
+        remaining = list(tracked)
+        while True:
+            remaining = [(record, proc) for record, proc in remaining if self._orphan_alive(proc)]
+            if not remaining:
+                return []
+            if self._orphan_now() >= deadline:
+                return remaining
+            self._orphan_sleep(self.orphan_poll_interval)
+
+    def _reap_orphans(self, records: list[dict]) -> tuple[bool, list[dict]]:
+        """Terminate recorded descendants after re-checking their identity.
+
+        Returns ``(ok, remaining)``. ``remaining`` contains only records whose
+        process could not be confirmed gone and must be persisted for a later
+        retry. Records that no longer match are skipped, never signalled.
+        """
+        if not records:
+            return True, []
+        self._log("orphan_reap_started", count=len(records))
+        tracked: list[tuple[dict, object]] = []
+        seen: set[int] = set()
+        for record in records:
+            pid = record.get("pid") if isinstance(record, dict) else None
+            if not isinstance(pid, int) or pid <= 1 or pid == os.getpid() or pid in seen:
+                self._log("orphan_skipped", pid=pid, reason="identity_mismatch")
+                continue
+            seen.add(pid)
+            proc, reason = _descendant_process(record)
+            if proc is None:
+                event = "orphan_skipped"
+                self._log(event, pid=pid, reason=reason)
+                continue
+            try:
+                proc.terminate()
+            except (psutil.NoSuchProcess, ProcessLookupError):
+                self._log("orphan_skipped", pid=pid, reason="exited")
+                continue
+            except (psutil.Error, OSError):
+                self._log("orphan_skipped", pid=pid, reason="signal_failed")
+                tracked.append((record, proc))
+                continue
+            self._log("orphan_signal", pid=pid, signal="SIGTERM")
+            tracked.append((record, proc))
+
+        remaining = self._wait_orphans(tracked, self.orphan_timeout)
+        alive_ids = {record["pid"] for record, _ in remaining}
+        for record, _ in tracked:
+            if record["pid"] not in alive_ids:
+                self._log("orphan_reaped", pid=record["pid"], signal="SIGTERM")
+
+        kill_tracked: list[tuple[dict, object]] = []
+        for record, proc in remaining:
+            try:
+                proc.kill()
+            except (psutil.NoSuchProcess, ProcessLookupError):
+                self._log("orphan_reaped", pid=record["pid"], signal="SIGTERM")
+                continue
+            except (psutil.Error, OSError):
+                self._log("orphan_reap_failed", pid=record["pid"], reason="signal_failed")
+                kill_tracked.append((record, proc))
+                continue
+            self._log("orphan_signal", pid=record["pid"], signal="SIGKILL")
+            kill_tracked.append((record, proc))
+
+        still = self._wait_orphans(kill_tracked, self.orphan_timeout)
+        still_ids = {record["pid"] for record, _ in still}
+        remaining_records: list[dict] = []
+        for record, _ in kill_tracked:
+            if record["pid"] in still_ids:
+                self._log("orphan_reap_failed", pid=record["pid"], reason="still_alive")
+                remaining_records.append(record)
+            else:
+                self._log("orphan_reaped", pid=record["pid"], signal="SIGKILL")
+        ok = not remaining_records
+        if ok:
+            self._log("orphans_reaped", count=len(tracked))
+        return ok, remaining_records
+
+    def _launch(self, orphans: list[dict] | None = None) -> dict | None:
         with (self.root / "control.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if self._check_stop():
@@ -267,6 +469,11 @@ class Supervisor:
                     raise SupervisorError(str(error)) from error
                 if existing is not None:
                     raise SupervisorError(f"Already running: PID {existing.pid}")
+            if orphans:
+                ok, remaining = self._reap_orphans(orphans)
+                self._set_descendants(remaining)
+                if not ok:
+                    raise SupervisorError("Orphan cleanup incomplete; refusing to start")
             return self.serve.start(self.serve_args, self.state, self.key)
 
     def _reap(self, pid: int) -> int | None:
@@ -299,8 +506,9 @@ class Supervisor:
         return 0
 
     def _loop(self) -> int:
+        pending_orphans: list[dict] = list(self._record.get("descendants", []))
         try:
-            record = self._launch()
+            record = self._launch(pending_orphans)
         except SupervisorError as error:
             self._log("start_refused", detail=str(error))
             return 1
@@ -315,22 +523,33 @@ class Supervisor:
             if self._check_stop():
                 return self._stop_child(record)
             try:
-                alive = self.serve.owned_process(record) is not None
+                alive = self.serve.owned_process(record)
             except Exception as error:
                 self._log("identity_mismatch", pid=record["pid"], detail=str(error))
                 return 1
             if alive:
+                self._refresh_descendants(alive)
                 self._wait(self.poll_interval)
                 continue
             status = self._reap(record["pid"])
             if self._check_stop():
+                self._set_descendants([])
                 self._log("stopped", pid=record["pid"], reason="exit-observed")
                 return 0
             if status is not None and os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM:
                 # The launcher's guarded ``stop`` sends SIGTERM. Treat that as
                 # a deliberate stop rather than a crash to be restarted.
+                self._set_descendants([])
                 self._log("stopped", pid=record["pid"], reason="sigterm")
                 return 0
+            orphans = list(self._record.get("descendants", []))
+            self._log("replica_exited", pid=record["pid"], count=len(orphans))
+            if orphans:
+                ok, remaining = self._reap_orphans(orphans)
+                self._set_descendants(remaining)
+                if not ok:
+                    self._log("restart_refused", pid=record["pid"], reason="orphans_alive")
+                    return 1
             lived = self._now() - started_at
             if lived >= self.stable_seconds:
                 consecutive = 0
@@ -358,13 +577,15 @@ class Supervisor:
                 self._log("stopped", pid=record["pid"], reason="during-backoff")
                 return 0
             try:
-                record = self._launch()
+                orphans = list(self._record.get("descendants", []))
+                record = self._launch(orphans)
             except SupervisorError as error:
                 self._log("restart_refused", detail=str(error))
                 return 1
             if record is None:
                 self._log("stopped", reason="during-backoff")
                 return 0
+            self._set_descendants([])
             self._log("started", pid=record["pid"], attempt=consecutive)
             started_at = self._now()
 
@@ -410,6 +631,8 @@ def _add_supervisor_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--restart-window", type=float, default=DEFAULT_RESTART_WINDOW)
     parser.add_argument("--stable-seconds", type=float, default=DEFAULT_STABLE_SECONDS)
     parser.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_INTERVAL)
+    parser.add_argument("--orphan-timeout", type=float, default=DEFAULT_REAP_TIMEOUT)
+    parser.add_argument("--max-descendants", type=int, default=DEFAULT_MAX_DESCENDANTS)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -465,6 +688,10 @@ def _run_command(args, root: Path) -> list[str]:
         str(args.stable_seconds),
         "--poll-interval",
         str(args.poll_interval),
+        "--orphan-timeout",
+        str(args.orphan_timeout),
+        "--max-descendants",
+        str(args.max_descendants),
     ]
     return command
 
@@ -586,6 +813,8 @@ def main() -> None:
             restart_window=args.restart_window,
             stable_seconds=args.stable_seconds,
             poll_interval=args.poll_interval,
+            orphan_timeout=args.orphan_timeout,
+            max_descendants=args.max_descendants,
         )
 
         def _request_stop(signum, frame):

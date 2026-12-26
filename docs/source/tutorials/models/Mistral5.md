@@ -236,6 +236,8 @@ Use `run` instead of `start` to keep the supervisor in the foreground (for examp
 
 After a crash, the replica restarts with exponential backoff. Defaults are a 5 s base, a 300 s ceiling, at most 5 restarts inside a 1,800 s window, and a 600 s stable-run reset. Tune them with `--backoff-base`, `--backoff-max`, `--max-restarts`, `--restart-window` and `--stable-seconds`. If the restart budget is exhausted, the supervisor exits non-zero instead of looping forever.
 
+If the API server dies abnormally, its `VLLM::EngineCore` and `VLLM::Worker_TP*` descendants can survive and keep holding device memory. The supervisor snapshots the server's descendant PIDs and identities while it runs and persists them in `supervisor.json`. Before a restart it re-checks each snapshot entry (PID, creation time, process name and command line) and terminates only the matching processes with `SIGTERM`, then `SIGKILL` after `--orphan-timeout` seconds (default 30, bounded by `--max-descendants`, default 64). Mismatched or already-exited entries are skipped with an `orphan_skipped` event and never signalled. If any orphan survives, the supervisor logs `orphan_reap_failed` and `restart_refused`, keeps the surviving entries for a later supervisor, and exits non-zero instead of starting a replica that would compete for device memory.
+
 Stop the supervised replica through the supervisor so it is not mistaken for a crash:
 
 ```bash
