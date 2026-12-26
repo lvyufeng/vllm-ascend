@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from copy import copy
+from dataclasses import replace
 from itertools import accumulate
 
 import torch
@@ -416,6 +417,11 @@ class NanoMQA(nn.Module):
     def __init__(self, *, vllm_config, config, prefix, topk_indices_buffer, has_indexer, reduce_results):
         super().__init__()
         dim = config.head_dim
+        cache_config = vllm_config.cache_config
+        if getattr(cache_config, "cache_dtype", "auto") == "int8":
+            # The MTP draft is a plain dense MQA layer without the C8 sparse
+            # path; keep its cache in BF16 while the target DSA layers run C8.
+            cache_config = replace(cache_config, cache_dtype="bfloat16")
         self.qkv_proj = QKVParallelLinear(
             config.hidden_size,
             dim,
@@ -431,7 +437,7 @@ class NanoMQA(nn.Module):
             dim,
             dim**-0.5,
             num_kv_heads=self.qkv_proj.num_kv_heads,
-            cache_config=vllm_config.cache_config,
+            cache_config=cache_config,
             prefix=f"{prefix}.attn",
         )
         self.o_proj = RowParallelLinear(

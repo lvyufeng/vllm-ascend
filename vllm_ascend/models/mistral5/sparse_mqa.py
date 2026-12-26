@@ -14,11 +14,13 @@ Ascend sparse kernel otherwise performs for a strided cache view.
 """
 
 from dataclasses import dataclass, fields
+from typing import ClassVar
 
 import torch
 import torch.nn.functional as F
 import torch_npu
 from torch import nn
+from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
@@ -42,6 +44,10 @@ from .config import resolve_w8a8_group
 
 _MQA_HEAD_DIM = 256
 _INDEXER_HEAD_DIM = 128
+_C8_TILE_SIZE = 128
+_C8_NUM_SCALES = (_MQA_HEAD_DIM * 2) // _C8_TILE_SIZE
+_C8_MAIN_DIM = _MQA_HEAD_DIM * 2
+_C8_MAIN_ROW_BYTES = _C8_MAIN_DIM + _C8_NUM_SCALES * get_dtype_size(torch.float32)
 _SPARSE_MQA_CACHE_ROW = _MQA_HEAD_DIM * 2 + _INDEXER_HEAD_DIM
 
 
@@ -119,6 +125,263 @@ def _write_sparse_mqa_cache(
     )
 
 
+def _quantize_sparse_mqa_rows_int8(
+    rows: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize ``[tokens, 512]`` K/V rows to packed INT8 plus 4 FP32 scales.
+
+    ``rows`` is ``[K(256) | V(256)]`` per token.  The 512 values are split
+    into four 128-value tiles with an independent symmetric scale each;
+    the returned scales are ``[K tile 0, K tile 1, V tile 0, V tile 1]``,
+    matching the C8 sparse-attention operator's row contract.
+    """
+    values = rows.float().reshape(-1, _C8_NUM_SCALES, _C8_TILE_SIZE)
+    scales = values.abs().amax(dim=-1).clamp_min(1e-12) / 127.0
+    quantized = torch.round(values / scales.unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
+    return quantized.reshape(-1, 512), scales
+
+
+def pack_sparse_mqa_kv_int8(quantized: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Pack ``[..., 512]`` INT8 payload and ``[..., 4]`` FP32 scales into rows."""
+    if quantized.dtype != torch.int8 or quantized.shape[-1] != _C8_MAIN_DIM:
+        raise ValueError(f"Expected int8 payload with last dim {_C8_MAIN_DIM}.")
+    if scales.dtype != torch.float32 or scales.shape[:-1] != quantized.shape[:-1] or scales.shape[-1] != 4:
+        raise ValueError("Expected FP32 scales with the same leading shape and four values per row.")
+    leading = quantized.shape[:-1]
+    payload = quantized.reshape(-1, _C8_MAIN_DIM)
+    scale_bytes = scales.reshape(-1, 4).contiguous().view(torch.int8)
+    return torch.cat((payload, scale_bytes), dim=-1).reshape(*leading, _C8_MAIN_ROW_BYTES)
+
+
+def unpack_sparse_mqa_kv_int8(packed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split packed rows into the INT8 payload and the four FP32 scales."""
+    if packed.dtype != torch.int8 or packed.shape[-1] != _C8_MAIN_ROW_BYTES:
+        raise ValueError(f"Expected int8 rows of {_C8_MAIN_ROW_BYTES} bytes.")
+    payload = packed[..., :_C8_MAIN_DIM]
+    scales = packed[..., _C8_MAIN_DIM:].contiguous().view(torch.float32)
+    return payload, scales
+
+
+def sparse_mqa_int8_scale_view(kv_cache: torch.Tensor) -> torch.Tensor:
+    """Return the FP32 scale view over each packed row's tail bytes."""
+    if kv_cache.dtype != torch.int8 or kv_cache.ndim != 4 or kv_cache.shape[-1] != _C8_MAIN_ROW_BYTES:
+        raise ValueError(f"Expected int8 KV cache with last dim {_C8_MAIN_ROW_BYTES}.")
+    if kv_cache.stride(-1) != 1:
+        raise ValueError("Packed INT8 KV rows must be contiguous along the last dimension.")
+    element_size = get_dtype_size(torch.float32)
+    if any(stride % element_size for stride in kv_cache.stride()[:-1]):
+        raise ValueError("Packed INT8 KV cache strides must be 4-byte aligned for the FP32 scale view.")
+    if kv_cache.storage_offset() % element_size:
+        raise ValueError("Packed INT8 KV cache base offset must be 4-byte aligned for the FP32 scale view.")
+    floats = kv_cache.view(torch.float32)
+    start = _C8_MAIN_DIM // element_size
+    return floats[..., start : start + _C8_NUM_SCALES]
+
+
+def _write_sparse_mqa_int8_cache_cpu(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    indexer_key: torch.Tensor | None,
+    kv_cache: torch.Tensor,
+    indexer_cache: torch.Tensor | None,
+    slot_mapping: torch.Tensor,
+    num_tokens: int,
+) -> None:
+    """CPU reference for boundary and layout tests; the NPU path is the Triton kernel."""
+    key_rows = key.reshape(-1, _MQA_HEAD_DIM)[:num_tokens]
+    value_rows = value.reshape(-1, _MQA_HEAD_DIM)[:num_tokens]
+    quantized, scales = _quantize_sparse_mqa_rows_int8(torch.cat((key_rows, value_rows), dim=-1))
+    slots = slot_mapping[:num_tokens].to(device=kv_cache.device, dtype=torch.long)
+    capacity = kv_cache.shape[0] * kv_cache.shape[1]
+    valid = (slots >= 0) & (slots < capacity)
+    if not bool(valid.any().item()):
+        return
+    selected = slots[valid]
+    flat = kv_cache.view(-1, _C8_MAIN_ROW_BYTES)
+    flat[selected, :_C8_MAIN_DIM] = quantized[valid]
+    flat_float = kv_cache.view(torch.float32).view(-1, _C8_MAIN_ROW_BYTES // 4)
+    flat_float[selected, _C8_MAIN_DIM // 4 :] = scales.to(torch.float32)[valid]
+    if indexer_key is not None and indexer_cache is not None:
+        ik_flat = indexer_cache.view(-1, _INDEXER_HEAD_DIM)
+        ik_rows = indexer_key.reshape(-1, _INDEXER_HEAD_DIM)[:num_tokens].to(dtype=ik_flat.dtype)
+        ik_flat[selected] = ik_rows[valid]
+
+
+@triton.jit
+def _write_sparse_mqa_int8_cache_kernel(
+    k_ptr,
+    v_ptr,
+    ik_ptr,
+    kv_cache_ptr,
+    ik_cache_ptr,
+    slot_ptr,
+    num_tokens,
+    capacity,
+    k_tok_stride,
+    v_tok_stride,
+    ik_tok_stride,
+    kv_block_stride,
+    kv_tok_stride,
+    ik_block_stride,
+    ik_tok_stride_cache,
+    block_size,
+    HAS_INDEXER: tl.constexpr,
+):
+    """Quantize K/V per token (four 128-value tiles) into packed int8 rows."""
+    pid = tl.program_id(0)
+    if pid >= num_tokens:
+        return
+    slot = tl.load(slot_ptr + pid).to(tl.int64)
+    if (slot < 0) | (slot >= capacity):
+        return
+    block = slot // block_size
+    offset = slot - block * block_size
+    row = kv_cache_ptr + block * kv_block_stride + offset * kv_tok_stride
+    scale_row = row + 512
+    # Four FP32 scales occupy bytes 512..527 of the 528-byte packed row.
+    scales = scale_row.to(tl.pointer_type(tl.float32))
+    QUANT_MAX: tl.constexpr = 127.0
+    SCALE_MIN: tl.constexpr = 1e-12
+    tiles = tl.arange(0, 2)[:, None]
+    lanes = tl.arange(0, 128)[None, :]
+    tile_offs = tiles * 128 + lanes
+    k = tl.load(k_ptr + pid * k_tok_stride + tile_offs).to(tl.float32)
+    k_scale = tl.maximum(tl.max(tl.abs(k), axis=1) / QUANT_MAX, SCALE_MIN)
+    k_q = tl.minimum(tl.maximum(tl.extra.cann.libdevice.nearbyint(k / k_scale[:, None]), -QUANT_MAX), QUANT_MAX)
+    tl.store(row + tile_offs, k_q.to(tl.int8))
+    v = tl.load(v_ptr + pid * v_tok_stride + tile_offs).to(tl.float32)
+    v_scale = tl.maximum(tl.max(tl.abs(v), axis=1) / QUANT_MAX, SCALE_MIN)
+    v_q = tl.minimum(tl.maximum(tl.extra.cann.libdevice.nearbyint(v / v_scale[:, None]), -QUANT_MAX), QUANT_MAX)
+    tl.store(row + 256 + tile_offs, v_q.to(tl.int8))
+    s_idx = tl.arange(0, 2)
+    tl.store(scales + s_idx, k_scale)
+    tl.store(scales + 2 + s_idx, v_scale)
+    if HAS_INDEXER:
+        ik_row = ik_cache_ptr + block * ik_block_stride + offset * ik_tok_stride_cache
+        offs_i = tl.arange(0, 128)
+        ik = tl.load(ik_ptr + pid * ik_tok_stride + offs_i)
+        tl.store(ik_row + offs_i, ik)
+
+
+def _write_sparse_mqa_int8_cache(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    indexer_key: torch.Tensor | None,
+    kv_cache: torch.Tensor,
+    indexer_cache: torch.Tensor | None,
+    slot_mapping: torch.Tensor,
+    num_tokens: int,
+) -> None:
+    if num_tokens <= 0:
+        return
+    if kv_cache.dtype != torch.int8 or kv_cache.shape[-1] != _C8_MAIN_ROW_BYTES:
+        raise ValueError(f"Expected int8 KV cache with last dim {_C8_MAIN_ROW_BYTES}.")
+    if not kv_cache.is_contiguous():
+        raise ValueError("Mistral 5 sparse MQA int8 KV cache must be contiguous.")
+    if indexer_cache is not None and not indexer_cache.is_contiguous():
+        raise ValueError("Mistral 5 sparse MQA indexer cache must be contiguous.")
+    if kv_cache.device.type != "npu":
+        _write_sparse_mqa_int8_cache_cpu(key, value, indexer_key, kv_cache, indexer_cache, slot_mapping, num_tokens)
+        return
+    has_indexer = indexer_key is not None
+    ik = indexer_key if has_indexer else key
+    ik_cache = indexer_cache if has_indexer else kv_cache
+    _write_sparse_mqa_int8_cache_kernel[(num_tokens,)](
+        key,
+        value,
+        ik,
+        kv_cache,
+        ik_cache,
+        slot_mapping,
+        num_tokens,
+        kv_cache.shape[0] * kv_cache.shape[1],
+        key.stride(0),
+        value.stride(0),
+        ik.stride(0) if has_indexer else 0,
+        kv_cache.stride(0),
+        kv_cache.stride(1),
+        ik_cache.stride(0) if has_indexer else 0,
+        ik_cache.stride(1) if has_indexer else 0,
+        kv_cache.shape[1],
+        HAS_INDEXER=has_indexer,
+    )
+
+
+def _dequantize_sparse_mqa_selected_rows_cpu(
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_len: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """CPU reference for one request's logical prefix ``0..seq_len-1``."""
+    key = torch.empty((seq_len, _MQA_HEAD_DIM), dtype=torch.bfloat16, device=kv_cache.device)
+    value = torch.empty_like(key)
+    if seq_len == 0:
+        return key, value
+    block_size = kv_cache.shape[1]
+    pages = block_table.long()
+    positions = torch.arange(seq_len, device=kv_cache.device)
+    rows = kv_cache[pages[positions // block_size], positions % block_size, 0]
+    payload, scales = unpack_sparse_mqa_kv_int8(rows)
+    values = payload.float().reshape(seq_len, _C8_NUM_SCALES, _C8_TILE_SIZE) * scales.reshape(
+        seq_len, _C8_NUM_SCALES, 1
+    )
+    values = values.reshape(seq_len, _C8_MAIN_DIM).to(torch.bfloat16)
+    return values[:, :_MQA_HEAD_DIM], values[:, _MQA_HEAD_DIM:]
+
+
+def _c8_sparse_attention_reference(
+    query: torch.Tensor,
+    topk_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    actual_query: torch.Tensor,
+    seq_lens: torch.Tensor,
+    scale: float,
+    kv_cache: torch.Tensor,
+    *,
+    apply_causal: bool,
+) -> torch.Tensor:
+    """Dense CPU reference for the C8 operator.
+
+    It exists for CPU tests that need to exercise the packed-row
+    dequantization and causal mask without the NPU operator.
+    """
+    out = torch.zeros_like(query)
+    num_reqs = block_table.shape[0]
+    max_blocks = block_table.shape[1]
+    for req in range(num_reqs):
+        q_start = 0 if req == 0 else int(actual_query[req - 1].item())
+        q_end = int(actual_query[req].item())
+        seq_len = int(seq_lens[req].item())
+        if q_end <= q_start:
+            continue
+        if apply_causal:
+            req_k, req_v = _dequantize_sparse_mqa_selected_rows_cpu(kv_cache, block_table[req], seq_len)
+        else:
+            flat = torch.zeros((max_blocks * kv_cache.shape[1], _C8_MAIN_ROW_BYTES), dtype=torch.int8)
+            for page in range(max_blocks):
+                flat[page * kv_cache.shape[1] : (page + 1) * kv_cache.shape[1]] = kv_cache[
+                    int(block_table[req, page].item())
+                ][:, 0]
+            payload, row_scales = unpack_sparse_mqa_kv_int8(flat)
+            values = payload.float().reshape(-1, _C8_NUM_SCALES, _C8_TILE_SIZE) * row_scales.reshape(
+                -1, _C8_NUM_SCALES, 1
+            )
+            values = values.reshape(-1, _C8_MAIN_DIM).to(torch.bfloat16)
+            req_k, req_v = values[:, :_MQA_HEAD_DIM], values[:, _MQA_HEAD_DIM:]
+        for token in range(q_start, q_end):
+            indices = topk_indices[token, 0, :] if topk_indices.ndim == 3 else topk_indices[token, :]
+            valid = (indices >= 0) & (indices.to(torch.long) < req_k.shape[0])
+            if apply_causal:
+                valid &= indices.to(torch.long) <= seq_len - (q_end - token)
+            valid_idx = indices[valid].to(torch.long)
+            if valid_idx.numel() == 0:
+                continue
+            scores = (query[token].float() @ req_k[valid_idx].float().T) * scale
+            probs = torch.softmax(scores, dim=-1)
+            out[token] = (probs @ req_v[valid_idx].float()).to(torch.bfloat16)
+    return out
+
+
 class NanoIndexer(nn.Module):
     """Checkpoint-compatible Mistral 5 DSA indexer projected in BF16."""
 
@@ -166,15 +429,40 @@ def _copy_attention_spec_fields(spec: AttentionSpec) -> dict:
 
 @dataclass(frozen=True, kw_only=True)
 class AscendMistral5SparseMQACacheSpec(AscendPackedAttentionSpec):
-    """Paged cache holding ``[K(256) | V(256) | indexer_K(128)]`` rows."""
+    """Paged cache holding ``[K(256) | V(256) | indexer_K(128)]`` rows.
+
+    BF16 rows store K, V and the indexer key directly.  An INT8 spec leaves
+    the indexer plane BF16 and stores the main plane as a 528-byte packed
+    row: ``[K(256 int8) | V(256 int8) | 4 tile scales (FP32)]``; see
+    ``_C8_MAIN_ROW_BYTES``.
+    """
+
+    def _validate_int8_geometry(self) -> None:
+        if self.num_kv_heads != 1 or self.head_size != _MQA_HEAD_DIM or self.head_size_v != _MQA_HEAD_DIM:
+            raise ValueError(
+                "Mistral 5 sparse MQA int8 KV cache requires one KV head with "
+                f"K/V head_dim {_MQA_HEAD_DIM}, got heads={self.num_kv_heads}, "
+                f"head_size={self.head_size}, head_size_v={self.head_size_v}."
+            )
 
     @property
     def state_content_size_bytes(self) -> int:
+        if self.is_int8():
+            self._validate_int8_geometry()
+            return _C8_MAIN_ROW_BYTES + _INDEXER_HEAD_DIM * get_dtype_size(torch.bfloat16)
         return (self.head_size + self.head_size_v + _INDEXER_HEAD_DIM) * get_dtype_size(self.dtype)
+
+    def is_int8(self) -> bool:
+        return self.dtype == torch.int8
 
     def get_packed_cache_layout(
         self, kernel_block_size: int
     ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
+        if self.is_int8():
+            self._validate_int8_geometry()
+            rv = (kernel_block_size, self.num_kv_heads, _C8_MAIN_ROW_BYTES)
+            ik = (kernel_block_size, self.num_kv_heads, _INDEXER_HEAD_DIM)
+            return ((rv, ik), (torch.int8, torch.bfloat16))
         kv_row = self.head_size + self.head_size_v
         rv = (kernel_block_size, self.num_kv_heads, kv_row)
         ik = (kernel_block_size, self.num_kv_heads, _INDEXER_HEAD_DIM)
@@ -184,6 +472,7 @@ class AscendMistral5SparseMQACacheSpec(AscendPackedAttentionSpec):
 class AscendMistral5SparseMQABackend(AscendAttentionBackend):
     """Dense-MQA cache backend that runs the token-level sparse kernels."""
 
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "bfloat16", "int8"]
     # The K/V/update is done inside ``forward``; vLLM must not call its
     # generic reshape-and-cache helper first.
     forward_includes_kv_cache_update = True
@@ -234,6 +523,16 @@ class AscendMistral5SparseMQABackend(AscendAttentionBackend):
         if block_size <= 0 or spec.block_size % block_size:
             raise ValueError("Attention kernel block size must divide the manager block size.")
         runtime_blocks = num_blocks * (spec.block_size // block_size)
+        if spec.dtype == torch.int8:
+            if spec.num_kv_heads != 1 or spec.head_size != _MQA_HEAD_DIM or spec.head_size_v != _MQA_HEAD_DIM:
+                raise ValueError("Mistral 5 sparse MQA int8 KV cache requires one KV head with K/V head_dim 256.")
+            return (
+                (
+                    (runtime_blocks, block_size, spec.num_kv_heads, _C8_MAIN_ROW_BYTES),
+                    (runtime_blocks, block_size, spec.num_kv_heads, _INDEXER_HEAD_DIM),
+                ),
+                (torch.int8, torch.bfloat16),
+            )
         kv_row = spec.head_size + spec.head_size_v
         return (
             (
@@ -369,10 +668,22 @@ class AscendMistral5SparseMQABackendImpl(AttentionImpl):
             cache = kv_cache
             if cache is None or cache.numel() == 0:
                 raise RuntimeError("Mistral 5 sparse MQA cache is not bound")
+            if cache.dtype == torch.int8:
+                raise RuntimeError("Mistral 5 sparse MQA int8 cache requires both cache components")
             kv_tensor = cache[..., :512]
             indexer_tensor = cache[..., 512:640]
         if kv_tensor is None or kv_tensor.numel() == 0:
             raise RuntimeError("Mistral 5 sparse MQA cache is not bound")
+        if indexer_tensor is None or indexer_tensor.numel() == 0:
+            raise RuntimeError("Mistral 5 sparse MQA indexer cache is not bound")
+        if indexer_tensor.dtype != torch.bfloat16:
+            raise RuntimeError("Mistral 5 sparse MQA keeps the indexer key cache in bfloat16")
+        is_int8 = kv_tensor.dtype == torch.int8
+        if not is_int8 and kv_tensor.dtype != torch.bfloat16:
+            raise RuntimeError(f"Unsupported Mistral 5 sparse MQA KV dtype {kv_tensor.dtype}")
+        if is_int8:
+            if kv_tensor.ndim != 4 or kv_tensor.shape[-1] != _C8_MAIN_ROW_BYTES or not kv_tensor.is_contiguous():
+                raise RuntimeError("Mistral 5 sparse MQA int8 cache requires contiguous 528-byte rows")
         if key is None or value is None:
             raise RuntimeError("Mistral 5 sparse MQA requires key and value inputs")
         key = key[:num_tokens]
@@ -387,8 +698,12 @@ class AscendMistral5SparseMQABackendImpl(AttentionImpl):
         indexer_k = indexer_k[:num_tokens]
         indexer_weights = indexer_weights[:num_tokens]
 
-        # Store K/V and the indexer key in the same paged block table.
-        _write_sparse_mqa_cache(key, value, indexer_k, kv_tensor, indexer_tensor, slot_mapping, num_tokens)
+        # Store K/V and the indexer key in the same paged block table.  INT8
+        # quantizes only the main [K | V] plane; the indexer key stays BF16.
+        if is_int8:
+            _write_sparse_mqa_int8_cache(key, value, indexer_k, kv_tensor, indexer_tensor, slot_mapping, num_tokens)
+        else:
+            _write_sparse_mqa_cache(key, value, indexer_k, kv_tensor, indexer_tensor, slot_mapping, num_tokens)
 
         topk_result = torch_npu.npu_lightning_indexer(
             query=indexer_q,
@@ -405,24 +720,47 @@ class AscendMistral5SparseMQABackendImpl(AttentionImpl):
         topk_indices = topk_result[0] if isinstance(topk_result, tuple) else topk_result
 
         query_pad = F.pad(query[:num_tokens], (0, 256))
-        result = torch.ops._C_ascend.npu_sparse_flash_attention(
-            query=query_pad,
-            key=kv_tensor,
-            value=kv_tensor,
-            sparse_indices=topk_indices,
-            scale_value=self.scale,
-            sparse_block_size=1,
-            block_table=block_table,
-            actual_seq_lengths_query=actual_query,
-            actual_seq_lengths_kv=seq_lens,
-            query_rope=None,
-            key_rope=None,
-            layout_query="TND",
-            layout_kv="PA_BSND",
-            sparse_mode=3,
-            attention_mode=2,
-            return_softmax_lse=False,
-        )
+        if is_int8:
+            result = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
+                query=query_pad,
+                key=kv_tensor,
+                value=kv_tensor,
+                sparse_indices=topk_indices,
+                scale_value=self.scale,
+                sparse_block_size=1,
+                block_table=block_table,
+                actual_seq_lengths_query=actual_query,
+                actual_seq_lengths_kv=seq_lens,
+                layout_query="TND",
+                layout_kv="PA_BSND",
+                sparse_mode=3,
+                attention_mode=2,
+                key_quant_mode=2,
+                value_quant_mode=2,
+                quant_scale_repo_mode=1,
+                tile_size=128,
+                rope_head_dim=0,
+                return_softmax_lse=False,
+            )
+        else:
+            result = torch.ops._C_ascend.npu_sparse_flash_attention(
+                query=query_pad,
+                key=kv_tensor,
+                value=kv_tensor,
+                sparse_indices=topk_indices,
+                scale_value=self.scale,
+                sparse_block_size=1,
+                block_table=block_table,
+                actual_seq_lengths_query=actual_query,
+                actual_seq_lengths_kv=seq_lens,
+                query_rope=None,
+                key_rope=None,
+                layout_query="TND",
+                layout_kv="PA_BSND",
+                sparse_mode=3,
+                attention_mode=2,
+                return_softmax_lse=False,
+            )
         if isinstance(result, tuple):
             result = result[0]
         # Query was [q(256) | 0(256)] over rows [K(256) | V(256)], so the

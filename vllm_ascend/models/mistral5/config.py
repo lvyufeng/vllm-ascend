@@ -68,11 +68,13 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
         if cache.enable_prefix_caching:
             raise ValueError("Nano requires --no-enable-prefix-caching")
         if (
-            cache.cache_dtype not in ("auto", "bfloat16")
+            cache.cache_dtype not in ("auto", "bfloat16", "int8")
             or cache.mamba_cache_dtype not in ("auto", "bfloat16")
             or cache.mamba_ssm_cache_dtype not in ("auto", "float32")
         ):
-            raise ValueError("Nano requires BF16 KV and convolution history with FP32 recurrent state")
+            raise ValueError(
+                "Nano requires BF16 or int8 (C8) KV and BF16 convolution history with FP32 recurrent state"
+            )
         if parallel.tensor_parallel_size not in (1, 2, 4, 8):
             raise ValueError("Nano TP size must divide both 16 attention heads and 24 GDP heads")
         if (

@@ -1,0 +1,375 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU checks for the Nano sparse MQA INT8 (C8) KV cache."""
+
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import torch
+
+from vllm_ascend.models.mistral5 import sparse_mqa
+from vllm_ascend.models.mistral5.config import Mistral5NanoConfig
+
+
+def _cache_spec(**overrides):
+    kwargs = dict(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=256,
+        head_size_v=256,
+        dtype=torch.int8,
+    )
+    kwargs.update(overrides)
+    return sparse_mqa.AscendMistral5SparseMQACacheSpec(**kwargs)
+
+
+class TestSparseMQAInt8Cache(unittest.TestCase):
+    def test_cache_layout_keeps_indexer_bf16_and_counts_scales(self):
+        spec = _cache_spec()
+        self.assertEqual(spec.state_content_size_bytes, 528 + 128 * 2)
+        self.assertEqual(spec.page_size_bytes, 128 * (528 + 128 * 2))
+        shapes, dtypes = spec.get_packed_cache_layout(128)
+        self.assertEqual(shapes, ((128, 1, 528), (128, 1, 128)))
+        self.assertEqual(dtypes, (torch.int8, torch.bfloat16))
+        runtime_shapes, runtime_dtypes = sparse_mqa.AscendMistral5SparseMQABackend.get_runtime_shapes_and_dtypes(
+            spec, 5, kernel_block_size=128
+        )
+        self.assertEqual(runtime_shapes, ((5, 128, 1, 528), (5, 128, 1, 128)))
+        self.assertEqual(runtime_dtypes, (torch.int8, torch.bfloat16))
+        self.assertIn("int8", sparse_mqa.AscendMistral5SparseMQABackend.supported_kv_cache_dtypes)
+
+        with self.assertRaisesRegex(ValueError, "one KV head"):
+            self.assertEqual(_cache_spec(num_kv_heads=2).state_content_size_bytes, 0)
+        with self.assertRaisesRegex(ValueError, "head_dim 256"):
+            _cache_spec(head_size=128).get_packed_cache_layout(128)
+
+    def test_customize_spec_maps_scheduler_int8_to_packed_layout(self):
+        from vllm.v1.kv_cache_interface import AttentionSpec
+
+        base = AttentionSpec(
+            block_size=128,
+            num_kv_heads=1,
+            head_size=256,
+            head_size_v=256,
+            dtype=torch.int8,
+        )
+        spec = sparse_mqa.AscendMistral5SparseMQABackend.customize_spec(base)
+        self.assertIsInstance(spec, sparse_mqa.AscendMistral5SparseMQACacheSpec)
+        self.assertTrue(spec.is_int8())
+        self.assertEqual(spec.state_content_size_bytes, 784)
+        self.assertEqual(spec.page_size_bytes, 128 * 784)
+
+    def test_allocator_views_are_contiguous_with_expected_strides(self):
+        from vllm_ascend.worker.v2 import attn_utils
+
+        spec = _cache_spec()
+        raw = torch.zeros(2 * spec.page_size_bytes, dtype=torch.int8)
+        main, indexer = attn_utils._reshape_packed_attention_cache(raw, spec, 128, True)
+        self.assertEqual(main.shape, (2, 128, 1, 528))
+        self.assertEqual(main.dtype, torch.int8)
+        self.assertTrue(main.is_contiguous())
+        self.assertEqual(main.stride(), (128 * 528, 528, 528, 1))
+        self.assertEqual(indexer.shape, (2, 128, 1, 128))
+        self.assertEqual(indexer.dtype, torch.bfloat16)
+        self.assertTrue(indexer.is_contiguous())
+        self.assertEqual(indexer.storage_offset(), 2 * 128 * 528 // 2)
+
+    def test_bf16_layout_is_unchanged(self):
+        spec = _cache_spec(dtype=torch.bfloat16)
+        self.assertEqual(spec.state_content_size_bytes, 1280)
+        shapes, dtypes = spec.get_packed_cache_layout(128)
+        self.assertEqual(shapes, ((128, 1, 512), (128, 1, 128)))
+        self.assertEqual(dtypes, (torch.bfloat16, torch.bfloat16))
+
+    def test_quantize_dequantize_matches_bf16_reference(self):
+        torch.manual_seed(1234)
+        tokens = 32
+        key = torch.randn(tokens, 1, 256, dtype=torch.bfloat16)
+        value = torch.randn(tokens, 1, 256, dtype=torch.bfloat16)
+        key[0].zero_()
+        value[0].zero_()
+        key[1, 0, 0] = 100.0
+        rows = torch.cat((key.reshape(tokens, 256), value.reshape(tokens, 256)), dim=-1)
+        quantized, scales = sparse_mqa._quantize_sparse_mqa_rows_int8(rows)
+        self.assertEqual(quantized.shape, (tokens, 512))
+        self.assertEqual(quantized.dtype, torch.int8)
+        self.assertEqual(scales.shape, (tokens, 4))
+        self.assertEqual(scales.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(scales).all())
+        self.assertTrue((scales > 0).all())
+
+        packed = sparse_mqa.pack_sparse_mqa_kv_int8(quantized, scales)
+        self.assertEqual(packed.shape, (tokens, 528))
+        self.assertEqual(packed.dtype, torch.int8)
+        self.assertTrue(torch.equal(packed[:, :512].view(torch.int8), quantized))
+        self.assertTrue(torch.equal(packed[:, 512:].contiguous().view(torch.float32), scales))
+        payload, unpacked_scales = sparse_mqa.unpack_sparse_mqa_kv_int8(packed)
+        self.assertTrue(torch.equal(payload, quantized))
+        self.assertTrue(torch.equal(unpacked_scales, scales))
+
+        dequantized = (payload.float().reshape(tokens, 4, 128) * unpacked_scales.reshape(tokens, 4, 1)).reshape(
+            tokens, 512
+        )
+        reference = rows.float()
+        error = (dequantized - reference).abs().reshape(tokens, 4, 128)
+        # Symmetric rounding to nearest leaves at most half an INT8 step.
+        self.assertTrue((error <= unpacked_scales.reshape(tokens, 4, 1) / 2 + 1e-5).all())
+        self.assertTrue(torch.equal(dequantized[0], torch.zeros(512)))
+        self.assertLess((dequantized - reference).abs().mean().item() / reference.abs().mean().item(), 0.01)
+
+    def test_scale_view_layout_and_stride(self):
+        cache = torch.zeros(2, 4, 1, 528, dtype=torch.int8)
+        scale_view = sparse_mqa.sparse_mqa_int8_scale_view(cache)
+        self.assertEqual(scale_view.shape, (2, 4, 1, 4))
+        self.assertEqual(scale_view.dtype, torch.float32)
+        self.assertEqual(scale_view.stride(0), 4 * 132)
+        self.assertEqual(scale_view.stride(1), 132)
+        self.assertEqual(scale_view.stride(-1), 1)
+        self.assertEqual(scale_view.storage_offset(), 128)
+
+        expected = torch.tensor([1.0, -2.0, 3.5, -4.25], dtype=torch.float32)
+        scale_view[1, 2, 0] = expected
+        row_slot = 1 * 4 + 2
+        raw_row = cache.view(-1, 528)[row_slot]
+        self.assertTrue(torch.equal(raw_row[:512], torch.zeros(512, dtype=torch.int8)))
+        self.assertTrue(torch.equal(raw_row[512:].contiguous().view(torch.float32), expected))
+        self.assertTrue(torch.equal(raw_row[512:], expected.view(torch.int8)))
+
+        with self.assertRaisesRegex(ValueError, "last dim"):
+            sparse_mqa.sparse_mqa_int8_scale_view(torch.zeros(2, 4, 1, 520, dtype=torch.int8))
+        misaligned = torch.zeros(2 * 4 * 528 + 1, dtype=torch.int8)[1:].view(2, 4, 1, 528)
+        with self.assertRaisesRegex(ValueError, "aligned"):
+            sparse_mqa.sparse_mqa_int8_scale_view(misaligned)
+
+    def test_cache_write_boundaries_and_slot_filtering(self):
+        torch.manual_seed(5)
+        cache = torch.full((2, 4, 1, 528), 0x5A, dtype=torch.int8)
+        indexer = torch.full((2, 4, 1, 128), -3.0, dtype=torch.bfloat16)
+        tokens = 7
+        key = torch.randn(tokens, 1, 256, dtype=torch.bfloat16)
+        value = torch.randn(tokens, 1, 256, dtype=torch.bfloat16)
+        indexer_key = torch.randn(tokens, 128, dtype=torch.bfloat16)
+        slots = torch.tensor([0, 3, 4, 7, -1, 8, 2], dtype=torch.int32)
+
+        sparse_mqa._write_sparse_mqa_int8_cache(key, value, indexer_key, cache, indexer, slots, tokens)
+
+        rows = torch.cat((key.reshape(tokens, 256), value.reshape(tokens, 256)), dim=-1)
+        quantized, scales = sparse_mqa._quantize_sparse_mqa_rows_int8(rows)
+        packed = sparse_mqa.pack_sparse_mqa_kv_int8(quantized, scales)
+        expected_cache = torch.full_like(cache, 0x5A)
+        expected_indexer = torch.full_like(indexer, -3.0)
+        for token, slot in ((0, 0), (1, 3), (2, 4), (3, 7), (6, 2)):
+            block, offset = divmod(slot, 4)
+            expected_cache[block, offset, 0] = packed[token]
+            expected_indexer[block, offset, 0] = indexer_key[token]
+        self.assertTrue(torch.equal(cache, expected_cache))
+        self.assertTrue(torch.equal(indexer, expected_indexer))
+
+        # Zero tokens and invalid-only slots are no-ops.
+        before_cache, before_indexer = cache.clone(), indexer.clone()
+        sparse_mqa._write_sparse_mqa_int8_cache(key, value, indexer_key, cache, indexer, slots, 0)
+        sparse_mqa._write_sparse_mqa_int8_cache(
+            key[:2], value[:2], indexer_key[:2], cache, indexer, torch.tensor([-1, 99], dtype=torch.int32), 2
+        )
+        self.assertTrue(torch.equal(cache, before_cache))
+        self.assertTrue(torch.equal(indexer, before_indexer))
+
+        # Block boundaries map logical slots 3 -> (0, 3) and 4 -> (1, 0).
+        block_table = torch.tensor([[0, 1]], dtype=torch.int32)
+        req_key, req_value = sparse_mqa._dequantize_sparse_mqa_selected_rows_cpu(cache, block_table[0], 8)
+        self.assertEqual(req_key.shape, (8, 256))
+        for token, slot in ((0, 0), (1, 3), (2, 4), (3, 7), (6, 2)):
+            expected = (quantized[token].float().reshape(4, 128) * scales[token].reshape(4, 1)).reshape(512).bfloat16()
+            self.assertTrue(torch.equal(req_key[slot], expected[:256]))
+            self.assertTrue(torch.equal(req_value[slot], expected[256:]))
+
+    def test_c8_forward_dispatches_quantized_attention_and_keeps_indexer(self):
+        torch.manual_seed(9)
+        tokens, blocks, block_size = 3, 2, 4
+        impl = sparse_mqa.AscendMistral5SparseMQABackendImpl(
+            num_heads=16, head_size=256, scale=16**-0.5, num_kv_heads=1, kv_cache_dtype="int8"
+        )
+        query = torch.randn(tokens, 16, 256, dtype=torch.bfloat16)
+        key = torch.randn(tokens, 1, 256, dtype=torch.bfloat16)
+        value = torch.randn(tokens, 1, 256, dtype=torch.bfloat16)
+        main_cache = torch.zeros(blocks, block_size, 1, 528, dtype=torch.int8)
+        indexer_cache = torch.zeros(blocks, block_size, 1, 128, dtype=torch.bfloat16)
+        output = torch.zeros(tokens, 16, 256, dtype=torch.bfloat16)
+        metadata = SimpleNamespace(
+            num_actual_tokens=tokens,
+            query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+            seq_lens=torch.tensor([tokens], dtype=torch.int32),
+            block_tables=torch.tensor([[0, 1]], dtype=torch.int32),
+            slot_mapping=torch.tensor([0, 1, 2], dtype=torch.int32),
+        )
+        impl._pending_indexer = (
+            torch.randn(tokens, 4, 128, dtype=torch.bfloat16),
+            torch.randn(tokens, 128, dtype=torch.bfloat16),
+            torch.randn(tokens, 4, dtype=torch.float32),
+        )
+        quant_result = torch.ones(tokens, 16, 512, dtype=torch.bfloat16)
+        quant_attention = Mock(return_value=(quant_result, torch.empty(0), torch.empty(0)))
+        plain_attention = Mock()
+        indexer = Mock(return_value=(torch.zeros(tokens, 1, 2, dtype=torch.int32), None))
+        with (
+            patch.object(sparse_mqa.torch_npu, "npu_lightning_indexer", indexer),
+            patch.object(
+                torch.ops._C_ascend,
+                "npu_kv_quant_sparse_flash_attention_vllm",
+                quant_attention,
+                create=True,
+            ),
+            patch.object(torch.ops._C_ascend, "npu_sparse_flash_attention", plain_attention, create=True),
+        ):
+            result = impl.forward(None, query, key, value, (main_cache, indexer_cache), metadata, output=output)
+        self.assertIs(result, output)
+        quant_attention.assert_called_once()
+        plain_attention.assert_not_called()
+        indexer.assert_called_once()
+        kwargs = quant_attention.call_args.kwargs
+        self.assertIs(kwargs["key"], main_cache)
+        self.assertIs(kwargs["value"], main_cache)
+        self.assertEqual(kwargs["key_quant_mode"], 2)
+        self.assertEqual(kwargs["value_quant_mode"], 2)
+        self.assertEqual(kwargs["quant_scale_repo_mode"], 1)
+        self.assertEqual(kwargs["tile_size"], 128)
+        self.assertEqual(kwargs["rope_head_dim"], 0)
+        self.assertEqual(kwargs["layout_kv"], "PA_BSND")
+        self.assertEqual(kwargs["sparse_mode"], 3)
+        self.assertEqual(kwargs["attention_mode"], 2)
+        self.assertFalse(kwargs["return_softmax_lse"])
+        self.assertIs(indexer.call_args.kwargs["key"], indexer_cache)
+        self.assertEqual(indexer.call_args.kwargs["key"].dtype, torch.bfloat16)
+        self.assertTrue(torch.equal(output, torch.ones_like(output)))
+        self.assertTrue((main_cache[0, 0, 0] != 0).any())
+        self.assertTrue((indexer_cache[0, 0, 0] != 0).any())
+        self.assertIsNone(impl._pending_indexer)
+
+    def test_bf16_forward_stays_on_plain_path(self):
+        tokens = 2
+        impl = sparse_mqa.AscendMistral5SparseMQABackendImpl(
+            num_heads=16, head_size=256, scale=16**-0.5, num_kv_heads=1, kv_cache_dtype="auto"
+        )
+        query = torch.randn(tokens, 16, 256, dtype=torch.bfloat16)
+        key = torch.randn(tokens, 1, 256, dtype=torch.bfloat16)
+        value = torch.randn(tokens, 1, 256, dtype=torch.bfloat16)
+        main_cache = torch.zeros(1, 4, 1, 512, dtype=torch.bfloat16)
+        indexer_cache = torch.zeros(1, 4, 1, 128, dtype=torch.bfloat16)
+        metadata = SimpleNamespace(
+            num_actual_tokens=tokens,
+            query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+            seq_lens=torch.tensor([tokens], dtype=torch.int32),
+            block_tables=torch.tensor([[0]], dtype=torch.int32),
+            slot_mapping=torch.tensor([0, 1], dtype=torch.int32),
+        )
+        impl._pending_indexer = (
+            torch.randn(tokens, 4, 128, dtype=torch.bfloat16),
+            torch.randn(tokens, 128, dtype=torch.bfloat16),
+            torch.randn(tokens, 4, dtype=torch.float32),
+        )
+        plain_attention = Mock(
+            return_value=(torch.ones(tokens, 16, 512, dtype=torch.bfloat16), torch.empty(0), torch.empty(0))
+        )
+        quant_attention = Mock()
+        write_plain = Mock()
+        write_int8 = Mock()
+        indexer = Mock(return_value=(torch.zeros(tokens, 1, 2, dtype=torch.int32), None))
+        with (
+            patch.object(sparse_mqa.torch_npu, "npu_lightning_indexer", indexer),
+            patch.object(
+                torch.ops._C_ascend,
+                "npu_kv_quant_sparse_flash_attention_vllm",
+                quant_attention,
+                create=True,
+            ),
+            patch.object(
+                torch.ops._C_ascend,
+                "npu_sparse_flash_attention",
+                plain_attention,
+                create=True,
+            ),
+            patch.object(sparse_mqa, "_write_sparse_mqa_cache", write_plain),
+            patch.object(sparse_mqa, "_write_sparse_mqa_int8_cache", write_int8),
+        ):
+            output = impl.forward(
+                None,
+                query,
+                key,
+                value,
+                (main_cache, indexer_cache),
+                metadata,
+                output=torch.zeros(tokens, 16, 256, dtype=torch.bfloat16),
+            )
+        self.assertIsNotNone(output)
+        write_plain.assert_called_once()
+        write_int8.assert_not_called()
+        plain_attention.assert_called_once()
+        quant_attention.assert_not_called()
+
+    def test_config_accepts_int8_and_rejects_other_kv_dtypes(self):
+        def make_config(cache_dtype):
+            return SimpleNamespace(
+                model_config=SimpleNamespace(enforce_eager=True),
+                compilation_config=SimpleNamespace(mode=None, cudagraph_mode=None),
+                cache_config=SimpleNamespace(
+                    enable_prefix_caching=False,
+                    cache_dtype=cache_dtype,
+                    mamba_cache_dtype="auto",
+                    mamba_ssm_cache_dtype="auto",
+                ),
+                parallel_config=SimpleNamespace(
+                    tensor_parallel_size=8,
+                    enable_expert_parallel=False,
+                    data_parallel_size=1,
+                    pipeline_parallel_size=1,
+                    decode_context_parallel_size=1,
+                    prefill_context_parallel_size=1,
+                ),
+                speculative_config=None,
+            )
+
+        for dtype in ("auto", "bfloat16", "int8"):
+            config = make_config(dtype)
+            Mistral5NanoConfig.verify_and_update_config(config)
+            self.assertEqual(config.cache_config.mamba_ssm_cache_dtype, "float32")
+        with self.assertRaisesRegex(ValueError, "BF16 or int8"):
+            Mistral5NanoConfig.verify_and_update_config(make_config("fp8"))
+
+    def test_c8_attention_reference_tracks_bf16_reference(self):
+        torch.manual_seed(17)
+        tokens, heads = 4, 2
+        key = torch.randn(tokens, 1, 256, dtype=torch.bfloat16)
+        value = torch.randn(tokens, 1, 256, dtype=torch.bfloat16)
+        query = torch.randn(tokens, heads, 256, dtype=torch.bfloat16)
+        cache = torch.zeros(1, 4, 1, 528, dtype=torch.int8)
+        indexer = torch.zeros(1, 4, 1, 128, dtype=torch.bfloat16)
+        slots = torch.arange(tokens, dtype=torch.int32)
+        sparse_mqa._write_sparse_mqa_int8_cache(key, value, None, cache, indexer, slots, tokens)
+        block_table = torch.tensor([[0]], dtype=torch.int32)
+        actual_query = torch.tensor([tokens], dtype=torch.int32)
+        seq_lens = torch.tensor([tokens], dtype=torch.int32)
+        topk = torch.arange(tokens, dtype=torch.int32).view(1, 1, tokens).expand(tokens, 1, tokens)
+        output = sparse_mqa._c8_sparse_attention_reference(
+            query=query,
+            topk_indices=topk,
+            block_table=block_table,
+            actual_query=actual_query,
+            seq_lens=seq_lens,
+            scale=16**-0.5,
+            kv_cache=cache,
+            apply_causal=True,
+        )
+        self.assertEqual(output.shape, query.shape)
+        self.assertTrue(torch.isfinite(output).all())
+        # Re-run the same dense reference over the original BF16 rows.
+        reference = torch.zeros_like(output)
+        for token in range(tokens):
+            selected = topk[token, 0, : token + 1].long()
+            scores = (query[token].float() @ key[selected, 0].float().T) * (16**-0.5)
+            probs = torch.softmax(scores, dim=-1)
+            reference[token] = (probs @ value[selected, 0].float()).to(torch.bfloat16)
+        self.assertTrue(torch.allclose(output.float(), reference.float(), atol=0.08, rtol=0.08))
+
+
+if __name__ == "__main__":
+    unittest.main()

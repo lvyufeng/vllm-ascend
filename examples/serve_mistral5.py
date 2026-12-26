@@ -53,6 +53,7 @@ def serve_args(args) -> list[str]:
             raise ValueError("Expected a W8A8_DYNAMIC checkpoint")
         quant = ["--quantization", "ascend"]
     speculative = ["--speculative-config", '{"method":"mtp","num_speculative_tokens":3}'] if args.mtp else []
+    kv_int8 = ["--kv-cache-dtype", "int8"] if getattr(args, "kv_int8", False) else []
     max_tokens = args.seqs * (4 if args.mtp else 1)
     graph = {
         "cudagraph_mode": "FULL_DECODE_ONLY",
@@ -68,7 +69,7 @@ def serve_args(args) -> list[str]:
         "--middleware", "vllm_ascend.models.mistral5.serving.NanoTextRoutes",
         "--tokenizer-mode", "mistral", "--config-format", "mistral", "--load-format", "mistral",
         "--reasoning-parser", "mistral", "--tool-call-parser", "mistral", "--enable-auto-tool-choice",
-        "--language-model-only", "--dtype", "bfloat16", *quant,
+        "--language-model-only", "--dtype", "bfloat16", *quant, *kv_int8,
         "--tensor-parallel-size", "8", "--max-model-len", str(CONTEXT),
         "--max-num-seqs", str(args.seqs), "--max-num-batched-tokens", str(args.batch_tokens),
         "--long-prefill-token-threshold", str(args.long_prefill_tokens),
@@ -322,6 +323,11 @@ def main() -> None:
         help="Admit prefills every N engine steps while decoding (1 allows interleaving on every step)",
     )
     launch.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=True)
+    launch.add_argument(
+        "--kv-int8",
+        action="store_true",
+        help="Store sparse MQA main KV as int8 C8 rows; indexer key and MTP draft stay BF16",
+    )
     for name in ("status", "check"):
         actions.add_parser(name)
     for name in ("metrics", "stop"):
