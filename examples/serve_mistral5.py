@@ -21,6 +21,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -64,6 +65,7 @@ def serve_args(args) -> list[str]:
         "--language-model-only", "--dtype", "bfloat16", *quant,
         "--tensor-parallel-size", "8", "--max-model-len", str(CONTEXT),
         "--max-num-seqs", str(args.seqs), "--max-num-batched-tokens", str(args.batch_tokens),
+        "--long-prefill-token-threshold", str(args.long_prefill_tokens),
         "--max-num-queued-reqs", str(args.seqs * 2), "--max-num-queued-tokens", str(CONTEXT + 16384),
         "--override-generation-config", '{"max_new_tokens":8192}',
         "--no-enable-prefix-caching", "--gpu-memory-utilization", "0.65",
@@ -102,9 +104,26 @@ def read_key(key: Path) -> str:
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("Expected an owner-only regular API key file (mode 0600)")
     token = key.read_text().strip()
-    if not token or not token.isascii() or not token.isprintable() or " " in token:
+    if not token or not token.isascii() or not token.isprintable() or " " in token or token.startswith("-"):
         raise ValueError("Invalid bearer token in API key file")
     return token
+
+
+def private_config(key: Path) -> Path:
+    """Supply the key through vLLM's YAML parser, never argv or a logged worker environment."""
+    if not key.exists() and not key.is_symlink():
+        with key.open("x") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(secrets.token_hex(32) + "\n")
+    token = read_key(key)
+    config = key.with_name("auth.yaml")
+    if config.is_symlink():
+        raise ValueError("Refusing a symlink for the private configuration")
+    # JSON is valid YAML; quote the key even if it looks like a YAML scalar.
+    with tempfile.NamedTemporaryFile("w", dir=key.parent, delete=False) as handle:
+        json.dump({"api-key": [token]}, handle)
+    Path(handle.name).replace(config)
+    return config
 
 
 def start(args, state: Path, key: Path) -> dict:
@@ -112,14 +131,11 @@ def start(args, state: Path, key: Path) -> dict:
     with socket.socket() as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((HOST, args.port))
-    if key.is_symlink():
-        raise ValueError("Refusing a symlink as an API key")
-    if not key.exists():
-        with key.open("x") as handle:
-            handle.write(secrets.token_urlsafe(32) + "\n")
-    env = dict(os.environ, VLLM_API_KEY=read_key(key))
-    # Do not inherit debugging routes or response-body logging from a dev shell.
-    for name in ("VLLM_DEBUG_LOG_API_SERVER_RESPONSE", "VLLM_SERVER_DEV_MODE"):
+    command.extend(["--config", str(private_config(key))])
+    # The Python frontend redacts api_key in its startup summary. A secondary
+    # Rust frontend would receive the parsed arguments on its command line.
+    env = dict(os.environ, VLLM_USE_RUST_FRONTEND="0")
+    for name in ("VLLM_API_KEY", "VLLM_DEBUG_LOG_API_SERVER_RESPONSE", "VLLM_SERVER_DEV_MODE"):
         env.pop(name, None)
     log_path = state.parent / f"serve-{time.time_ns()}.log"
     with log_path.open("xb") as log:
@@ -228,6 +244,13 @@ def main() -> None:
     launch.add_argument("--seqs", type=int, choices=(16, 32, 64), default=16)
     launch.add_argument("--blocks", type=int, choices=(2048, 4096), default=2048)
     launch.add_argument("--batch-tokens", type=int, choices=(2048, 4096, 8192), default=8192)
+    launch.add_argument(
+        "--long-prefill-tokens",
+        type=int,
+        choices=(0, 512, 1024, 2048),
+        default=512,
+        help="Per-request prefill chunk cap when other requests are present (0 disables it)",
+    )
     launch.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=True)
     for name in ("status", "check", "stop"):
         actions.add_parser(name)
