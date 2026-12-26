@@ -15,11 +15,16 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
         mm = model_config.multimodal_config
         if mm is not None and not mm.language_model_only:
             raise ValueError("Mistral 5 Nano requires --language-model-only")
-        if model_config.quantization or model_config.quantization_config:
-            raise ValueError("Nano loads the original MXFP4 experts into BF16. Omit --quantization.")
+        if model_config.quantization not in (None, "ascend"):
+            raise ValueError(
+                "Nano supports either no quantization (BF16 dequantized MXFP4) "
+                "or --quantization ascend (ModelSlim W8A8_DYNAMIC checkpoint)"
+            )
+        if model_config.quantization_config:
+            raise ValueError("Nano does not support online quantization_config")
         quant = model_config.model_arch_config.quantization_config
-        if quant and quant.get("quant_method") != "mistral5":
-            raise ValueError("Nano requires the original Mistral 5 MXFP4 checkpoint")
+        if quant and quant.get("quant_method") not in (None, "mistral5", "ascend"):
+            raise ValueError("Nano requires the original Mistral 5 MXFP4 checkpoint or an ascend W8A8 conversion")
 
         if config.index_topk != 2048:
             raise ValueError("Nano DSA requires index_topk=2048")

@@ -449,6 +449,26 @@ class AscendMistral5SparseMQABackendImpl(AttentionImpl):
         return output
 
 
+def _layer_quant_config(quant_config, prefix: str, shard_names: tuple[str, ...]):
+    """Return ``quant_config`` only when this linear is described as quantized.
+
+    A W8A8 ModelSlim checkpoint may quantize only the routed experts.  The
+    packed ``qkv_proj`` lookup requires all fused shard keys to exist, so
+    absent attention entries must be treated as an unquantized layer instead
+    of passing the config down.
+    """
+    if quant_config is None:
+        return None
+    description = getattr(quant_config, "quant_description", None)
+    if not isinstance(description, dict):
+        return quant_config
+    for shard in shard_names:
+        key = f"{prefix}.{shard}.weight"
+        if description.get(key) not in (None, "FLOAT"):
+            return quant_config
+    return None
+
+
 class NanoSparseMQA(nn.Module):
     """Sparse MQA (DSA) attention layer for the Mistral 5 Nano preview."""
 
@@ -464,12 +484,14 @@ class NanoSparseMQA(nn.Module):
     ) -> None:
         super().__init__()
         dim = config.head_dim
+        quant_config = getattr(vllm_config, "quant_config", None)
         self.qkv_proj = QKVParallelLinear(
             config.hidden_size,
             dim,
             config.num_attention_heads,
             config.num_key_value_heads,
             bias=False,
+            quant_config=_layer_quant_config(quant_config, prefix, ("wq", "wk", "wv")),
             prefix=f"{prefix}.qkv_proj",
         )
         kv_size = self.qkv_proj.num_kv_heads * dim
@@ -492,6 +514,7 @@ class NanoSparseMQA(nn.Module):
             config.num_attention_heads * dim,
             config.hidden_size,
             bias=False,
+            quant_config=_layer_quant_config(quant_config, prefix, ("o_proj",)),
             reduce_results=reduce_results,
             prefix=f"{prefix}.o_proj",
         )

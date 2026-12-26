@@ -70,6 +70,8 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
         rank = get_tensor_model_parallel_rank()
         tp_size = get_tensor_model_parallel_world_size()
         loaded_experts = set()
+        loaded_expert_params: set[str] = set()
+        loaded_parts: dict[tuple[str, int], set[str]] = {}
         pending: dict[tuple[str, int], tuple[str, torch.Tensor | torch.Size]] = {}
         pending_bytes = 0
         params = dict(self.named_parameters())
@@ -88,8 +90,10 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                     if name in seen:
                         raise ValueError(f"Duplicate Nano text weight {raw_name}")
                     seen.add(name)
-                    if tensor.dtype not in (torch.bfloat16, torch.float32):
-                        raise ValueError(f"Expected BF16 or FP32 text weight for {raw_name}, got {tensor.dtype}")
+                    if tensor.dtype not in (torch.bfloat16, torch.float32, torch.int8):
+                        raise ValueError(f"Unexpected text weight dtype for {raw_name}: {tensor.dtype}")
+                    if tensor.dtype == torch.int8 and not name.endswith(".weight"):
+                        raise ValueError(f"Unexpected int8 text scale for {raw_name}")
                     yield name, tensor
                     continue
 
@@ -99,6 +103,65 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                 index = int(expert)
                 if not 0 <= index < self.num_routed_experts:
                     raise ValueError(f"Invalid expert index in {raw_name}")
+                target_param = params.get(destination)
+                if target_param is not None and target_param.dtype == torch.int8:
+                    # W8A8_DYNAMIC ModelSlim experts: keep int8 weights and
+                    # per-output-channel scales; TP splits output rows for w1
+                    # and input columns for w2, matching the BF16 path.
+                    if leaf not in ("weight", "weight_scale", "weight_offset"):
+                        raise ValueError(f"Unexpected W8A8 expert tensor {raw_name}")
+                    key = (destination, index)
+                    parts = loaded_parts.setdefault(key, set())
+                    if key in loaded_experts or leaf in parts:
+                        raise ValueError(f"Duplicate W8A8 expert tensor {raw_name}")
+                    if leaf == "weight":
+                        if tensor.ndim != 2 or tensor.dtype != torch.int8:
+                            raise ValueError(f"Expected 2-D int8 expert weight for {raw_name}")
+                        target = target_param[index]
+                        if projection == "w1":
+                            if tensor.shape[0] % tp_size:
+                                raise ValueError(f"TP split crosses expert rows in {raw_name}")
+                            local = tensor.chunk(tp_size, dim=0)[rank]
+                        else:
+                            if tensor.shape[1] % tp_size:
+                                raise ValueError(f"TP split crosses expert input in {raw_name}")
+                            local = tensor.chunk(tp_size, dim=1)[rank]
+                        shard = local.t().contiguous()
+                        if target.shape != shard.shape:
+                            raise ValueError(
+                                f"Unexpected W8A8 {leaf} shape for {raw_name}: "
+                                f"{tuple(shard.shape)} vs {tuple(target.shape)}"
+                            )
+                        target.copy_(shard)
+                        loaded_expert_params.add(destination)
+                    else:
+                        if tensor.dtype not in (torch.bfloat16, torch.float32):
+                            raise ValueError(f"Unexpected W8A8 expert scale dtype for {raw_name}: {tensor.dtype}")
+                        part = leaf.removeprefix("weight_")
+                        scale_name = f"{prefix}.experts.{projection}_{part}"
+                        scale_param = params.get(scale_name)
+                        if scale_param is None:
+                            raise ValueError(f"Missing W8A8 expert parameter {scale_name}")
+                        target = scale_param[index]
+                        flat = tensor.reshape(-1)
+                        if projection == "w1":
+                            if flat.numel() % tp_size:
+                                raise ValueError(f"TP split crosses expert scale in {raw_name}")
+                            local = flat.chunk(tp_size)[rank]
+                        else:
+                            local = flat
+                        if target.numel() != local.numel():
+                            raise ValueError(
+                                f"Unexpected W8A8 {leaf} size for {raw_name}: "
+                                f"{local.numel()} vs {target.numel()}"
+                            )
+                        target.copy_(local.to(dtype=target.dtype))
+                        loaded_expert_params.add(scale_name)
+                    parts.add(leaf)
+                    if len(parts) == 3:
+                        loaded_experts.add(key)
+                    continue
+
                 key = (destination, index)
                 previous = pending.get(key)
                 if (
@@ -141,6 +204,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                 f"Incomplete Nano expert checkpoint: loaded {len(loaded_experts)} of {expected} projections"
             )
         loaded.update(name for name, _ in loaded_experts)
+        loaded.update(loaded_expert_params)
         # Pixtral consumes the inner loader's result, so the outer default loader
         # cannot detect missing parameters or a partially filled QKV/conv stack.
         missing = params.keys() - loaded

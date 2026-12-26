@@ -22,7 +22,6 @@ from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
-    get_draft_quant_config,
     maybe_prefix,
 )
 from vllm.models.mistral.mistral5.nvidia import moe
@@ -218,7 +217,10 @@ class AscendMistral5MTP(nn.Module):
         ):
             if hasattr(draft_hf_config, field):
                 delattr(draft_hf_config, field)
-        draft_quant_config = get_draft_quant_config(vllm_config)
+        # The draft head intentionally stays BF16: its weights are the
+        # original MXFP4 checkpoint (dequantized on load), while the target
+        # model may be a W8A8 ModelSlim conversion.
+        draft_quant_config = None
         self.config = draft_hf_config
         self.quant_config = draft_quant_config
         vllm_config.model_config = draft_model_config
@@ -379,6 +381,10 @@ class Mistral5MTPConfig(VerifyAndUpdateConfig):
             raise ValueError("Ascend Mistral5 MTP supports the Nano preview checkpoint only")
         if model_config.dtype != torch.bfloat16:
             raise ValueError("Mistral5 MTP requires --dtype bfloat16")
+        # The MTP draft stays BF16 even when the target uses --quantization
+        # ascend; its packed MXFP4 experts are dequantized on load.
+        model_config.quantization = None
+        model_config.quantization_config = None
         model_config.model_arch_config.quantization_config = None
         for cfg in (model_config.hf_config, config):
             if hasattr(cfg, "quantization_config"):
