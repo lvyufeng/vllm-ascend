@@ -1773,11 +1773,20 @@ def _reshape_mamba_kv_cache(
 
 
 def _reshape_packed_attention_cache(
-    raw_cache: torch.Tensor, spec: AscendPackedAttentionSpec, kernel_block_size: int
+    raw_cache: torch.Tensor,
+    spec: AscendPackedAttentionSpec,
+    kernel_block_size: int,
+    contiguous_components: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     kernel_pages = spec.block_size // kernel_block_size
     num_blocks = raw_cache.numel() // spec.page_size_bytes * kernel_pages
     shapes, dtypes = spec.get_packed_cache_layout(kernel_block_size)
+    if contiguous_components:
+        return create_contiguous_cache_component_views(
+            raw_cache,
+            [(num_blocks, *shape) for shape in shapes],
+            dtypes,
+        )
     return create_cache_component_views(
         raw_cache,
         [(num_blocks, *shape) for shape in shapes],
@@ -1830,7 +1839,10 @@ def _reshape_kv_cache_v2(
 
             if isinstance(kv_cache_spec, AscendPackedAttentionSpec):
                 kv_caches[layer_name] = _reshape_packed_attention_cache(
-                    kv_cache_raw_tensors[layer_name], kv_cache_spec, kernel_block_size
+                    kv_cache_raw_tensors[layer_name],
+                    kv_cache_spec,
+                    kernel_block_size,
+                    _uses_contiguous_cache_components(group.backend, kv_cache_spec),
                 )
                 continue
 
