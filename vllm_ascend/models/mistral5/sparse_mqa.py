@@ -271,11 +271,16 @@ class AscendMistral5SparseMQABackendImpl(AttentionImpl):
         return None
 
     @staticmethod
-    def _unpack_metadata(attn_metadata, num_tokens: int):
+    def _unpack_metadata(attn_metadata, num_tokens: int, device=None):
         query_start_loc = getattr(attn_metadata, "query_start_loc", None)
         if query_start_loc is None:
             query_start_loc = getattr(attn_metadata, "query_start_loc_gpu", None)
         seq_lens = getattr(attn_metadata, "seq_lens", None)
+        # The generic Ascend metadata keeps a CPU mirror in ``seq_lens`` for
+        # FIA's host-side planning; the kernels need the device copy.
+        seq_lens_device = getattr(attn_metadata, "seq_lens_gpu", None)
+        if seq_lens_device is not None and seq_lens_device.numel() > 0:
+            seq_lens = seq_lens_device
         block_tables = getattr(attn_metadata, "block_tables", None)
         if block_tables is None:
             block_tables = getattr(attn_metadata, "block_table", None)
@@ -297,15 +302,26 @@ class AscendMistral5SparseMQABackendImpl(AttentionImpl):
         )
         if num_reqs <= 0 or num_tokens <= 0:
             return None
+        target_device = device
+        if target_device is None:
+            target_device = query_start_loc.device
         block_table = block_tables[:num_reqs]
         if block_table.dtype != torch.int32:
             block_table = block_table.to(torch.int32)
+        if block_table.device != target_device:
+            block_table = block_table.to(target_device)
         block_table = block_table.contiguous()
         seq_lens_i32 = seq_lens[:num_reqs].to(torch.int32).contiguous()
+        if seq_lens_i32.device != target_device:
+            seq_lens_i32 = seq_lens_i32.to(target_device).contiguous()
         actual_query = (
             query_start_loc[1 : num_reqs + 1].to(torch.int32).contiguous()
         )
+        if actual_query.device != target_device:
+            actual_query = actual_query.to(target_device).contiguous()
         slot_mapping = slot_mapping[:num_tokens]
+        if slot_mapping.device != target_device:
+            slot_mapping = slot_mapping.to(target_device)
         return block_table, seq_lens_i32, actual_query, slot_mapping
 
     def forward(
@@ -334,7 +350,9 @@ class AscendMistral5SparseMQABackendImpl(AttentionImpl):
         if num_tokens <= 0:
             return output.fill_(0)
 
-        metadata = self._unpack_metadata(attn_metadata, num_tokens)
+        metadata = self._unpack_metadata(
+            attn_metadata, num_tokens, device=query.device
+        )
         if metadata is None:
             return output.fill_(0)
         block_table, seq_lens, actual_query, slot_mapping = metadata
