@@ -36,7 +36,9 @@ def _write_checkpoint(root: Path) -> dict[str, object]:
     pattern = conv.parse_hybrid_pattern(FULL_PATTERN)
     dsa = _sublayer(pattern, "*")
     gdp = _sublayer(pattern, "M")
-    moe = _sublayer(pattern, "E")
+    # MoE FFN weights carry the block's mixer sublayer index in the
+    # consolidated checkpoint (not the following "E" FFN symbol).
+    moe = dsa
     dense = _sublayer(pattern, "-")
     root.mkdir(parents=True, exist_ok=True)
     (root / "params.json").write_text(json.dumps({"hybrid_layer_pattern": FULL_PATTERN}))

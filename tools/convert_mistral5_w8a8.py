@@ -315,7 +315,14 @@ def classify_quant_target(
     pattern: HybridPattern,
     groups: frozenset[str],
 ) -> TargetInfo | None:
-    """Return target metadata if ``name`` is a quantizable weight key."""
+    """Return target metadata if ``name`` is a quantizable weight key.
+
+    Consolidated Mistral 5 checkpoints name an MoE block's FFN weights with
+    the block's mixer sublayer index (e.g. ``layers.12.experts...`` for the
+    DSA block whose FFN symbol is at index 13), while dense FFN weights use
+    their own ``-`` sublayer index.  Both map to the same decoder block; use
+    the block's FFN type rather than the raw symbol to classify them.
+    """
     if not name.endswith(".weight"):
         return None
     match = _SUBLAYER_WEIGHT.match(name)
@@ -327,9 +334,10 @@ def classify_quant_target(
     rest = match.group(2)
     block = pattern.block_of(sublayer)
     symbol = pattern.sublayer_chars[sublayer]
+    ffn_type = pattern.ffn_types[block]
 
     if _EXPERT_WEIGHT.match(rest) is not None:
-        if "experts" in groups and symbol == "E":
+        if "experts" in groups and ffn_type == "moe":
             return TargetInfo("experts", block, sublayer, True)
         return None
     if _ATTN_WEIGHT.match(rest) is not None:
@@ -337,11 +345,11 @@ def classify_quant_target(
             return TargetInfo("attention", block, sublayer, False)
         return None
     if _SHARED_WEIGHT.match(rest) is not None:
-        if "shared" in groups and symbol == "E":
+        if "shared" in groups and ffn_type == "moe":
             return TargetInfo("shared", block, sublayer, False)
         return None
     if _DENSE_WEIGHT.match(rest) is not None:
-        if "dense" in groups and symbol == "-":
+        if "dense" in groups and ffn_type == "dense":
             return TargetInfo("dense", block, sublayer, False)
         return None
     return None
@@ -548,10 +556,6 @@ def convert_checkpoint(
             "stats": stats,
             "index_path": str(index_path),
             "runtime_names_sample": [
-                map_mistral5_weight_name(k, pattern.sublayer_blocks)
-                for k in list(targets)[:5]
-            ],
-            "description_runtime_name_sample": [
                 map_mistral5_weight_name(k, pattern.sublayer_blocks)
                 for k in list(targets)[:5]
             ],
