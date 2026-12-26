@@ -304,9 +304,7 @@ class AscendMistral5MTP(nn.Module):
                     continue
                 if ".indexer." in raw_name or raw_name.endswith((".qscale_weight", ".qscale_act")):
                     continue
-                name = map_mistral5_mtp_weight_name(
-                    raw_name, self.layer_offset, latent_moe_shortcut=latent_shortcut
-                )
+                name = map_mistral5_mtp_weight_name(raw_name, self.layer_offset, latent_moe_shortcut=latent_shortcut)
                 if name is None:
                     continue
                 if ".experts." not in name:
@@ -357,9 +355,7 @@ class AscendMistral5MTP(nn.Module):
                 target.copy_(dequantize_expert_shard(weight, scale))
                 loaded_experts.add(key)
 
-        loaded = AutoWeightsLoader(self).load_weights(
-            text_weights(), mapper=self._packed_weights_mapper()
-        )
+        loaded = AutoWeightsLoader(self).load_weights(text_weights(), mapper=self._packed_weights_mapper())
         expected = self.config.num_hidden_layers * n_experts * 2
         if pending or len(loaded_experts) != expected:
             raise ValueError(

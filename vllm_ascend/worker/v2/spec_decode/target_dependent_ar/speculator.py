@@ -319,9 +319,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             if isinstance(target_lens, torch.Tensor):
                 target_np = target_lens[:num_reqs].detach().cpu().numpy()
                 rejected_np = num_rejected[:num_reqs].to("cpu", non_blocking=False).numpy()
-                base_seq_lens[:num_reqs] = np.maximum(
-                    target_np.astype(np.int32) - rejected_np.astype(np.int32), 0
-                )
+                base_seq_lens[:num_reqs] = np.maximum(target_np.astype(np.int32) - rejected_np.astype(np.int32), 0)
         # PCP can change the draft prefill token layout and uniform decode
         # shape. Negotiate its DP agreement instead of reusing the target's.
         sync_state = None if self.pcp_manager is not None else dp_sync_state

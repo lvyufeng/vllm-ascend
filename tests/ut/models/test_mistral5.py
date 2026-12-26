@@ -32,9 +32,9 @@ def _cpu_copy_conv_state(cache, packed, cache_indices, query_start_loc, packed_i
     packed.zero_()
     packed[rows] = cache[cache_indices[rows]]
     packed_indices.copy_(
-        torch.where(active, torch.arange(cache_indices.numel(), device=packed_indices.device), cache_indices.numel()).to(
-            packed_indices.dtype
-        )
+        torch.where(
+            active, torch.arange(cache_indices.numel(), device=packed_indices.device), cache_indices.numel()
+        ).to(packed_indices.dtype)
     )
 
 
@@ -116,10 +116,8 @@ class TestMistral5Nano(unittest.TestCase):
         shapes, dtypes = spec.get_packed_cache_layout(128)
         self.assertEqual(shapes, ((128, 1, 512), (128, 1, 128)))
         self.assertEqual(dtypes, (torch.bfloat16, torch.bfloat16))
-        runtime_shapes, runtime_dtypes = (
-            sparse.AscendMistral5SparseMQABackend.get_runtime_shapes_and_dtypes(
-                spec, 5, kernel_block_size=128
-            )
+        runtime_shapes, runtime_dtypes = sparse.AscendMistral5SparseMQABackend.get_runtime_shapes_and_dtypes(
+            spec, 5, kernel_block_size=128
         )
         self.assertEqual(
             runtime_shapes,
@@ -210,7 +208,9 @@ class TestMistral5Nano(unittest.TestCase):
             non_spec_prefill_metadata=None,
             non_spec_state_indices_tensor=torch.tensor([5, 7, 9], dtype=torch.int32),
         )
-        builder._attach_non_spec_prefill_metadata(meta, SimpleNamespace(cu_seqlens_host=starts), torch.tensor([5, 7, 9]))
+        builder._attach_non_spec_prefill_metadata(
+            meta, SimpleNamespace(cu_seqlens_host=starts), torch.tensor([5, 7, 9])
+        )
         prefill = meta.non_spec_prefill_metadata
         self.assertIsNone(prefill.step_chunks)
         self.assertIsNotNone(prefill.short_plan)
@@ -437,8 +437,10 @@ class TestMistral5Nano(unittest.TestCase):
         output = torch.randn(10, 64, dtype=torch.bfloat16, device="npu")
         scores = torch.rand(1, 10, dtype=torch.float32, device="npu")
         expected = (
-            torch.empty_like(output).index_copy_(0, order, output).view(1, 10, -1).float() * scores.unsqueeze(-1)
-        ).sum(1).to(output.dtype)
+            (torch.empty_like(output).index_copy_(0, order, output).view(1, 10, -1).float() * scores.unsqueeze(-1))
+            .sum(1)
+            .to(output.dtype)
+        )
         torch.testing.assert_close(ops.combine_tokens(output, order, scores), expected)
 
     def test_multi_token_routing_matches_reference(self):
@@ -457,22 +459,17 @@ class TestMistral5Nano(unittest.TestCase):
         expected_ends.scatter_add_(0, flat_ids, torch.ones_like(flat_ids))
         self.assertEqual(ends.tolist(), expected_ends.cumsum(0).tolist())
         self.assertEqual(sorted(order.tolist()), list(range(tokens * top_k)))
-        torch.testing.assert_close(
-            grouped, x.index_select(0, order // top_k)
-        )
-        output = torch.randn(
-            tokens * top_k, hidden, dtype=torch.bfloat16, device="npu"
-        )
+        torch.testing.assert_close(grouped, x.index_select(0, order // top_k))
+        output = torch.randn(tokens * top_k, hidden, dtype=torch.bfloat16, device="npu")
         expected = (
-            torch.empty_like(output)
-            .index_copy_(0, order, output)
-            .view(tokens, top_k, hidden)
-            .float()
-            * scores.unsqueeze(-1)
-        ).sum(1).to(output.dtype)
-        torch.testing.assert_close(
-            ops.combine_tokens(output, order, scores), expected
+            (
+                torch.empty_like(output).index_copy_(0, order, output).view(tokens, top_k, hidden).float()
+                * scores.unsqueeze(-1)
+            )
+            .sum(1)
+            .to(output.dtype)
         )
+        torch.testing.assert_close(ops.combine_tokens(output, order, scores), expected)
 
     def test_fused_gdp_gates_and_dense_activation(self):
         if not hasattr(torch, "npu") or not torch.npu.is_available():
@@ -488,16 +485,11 @@ class TestMistral5Nano(unittest.TestCase):
         )
         a_log = torch.randn(heads, dtype=torch.float32, device="npu")
         dt_bias = torch.randn(heads, dtype=torch.float32, device="npu")
-        g, beta = ops.gdp_gates(
-            decay_beta, a_log, dt_bias, heads, householder, -5.0
-        )
+        g, beta = ops.gdp_gates(decay_beta, a_log, dt_bias, heads, householder, -5.0)
         expected_g = (
-            -a_log.float().exp()
-            * torch.nn.functional.softplus(decay_beta[:, :heads].float() + dt_bias)
+            -a_log.float().exp() * torch.nn.functional.softplus(decay_beta[:, :heads].float() + dt_bias)
         ).clamp_min(-5.0)
-        expected_beta = (
-            decay_beta[:, heads:].float().sigmoid().view(tokens, heads, householder)
-        )
+        expected_beta = decay_beta[:, heads:].float().sigmoid().view(tokens, heads, householder)
         torch.testing.assert_close(g, expected_g)
         torch.testing.assert_close(beta, expected_beta)
         x = torch.randn(128, 64, dtype=torch.bfloat16, device="npu") * 4.0
@@ -576,15 +568,11 @@ class TestMistral5Nano(unittest.TestCase):
         beta = torch.randn(tokens, heads, householder, dtype=torch.float32, device="npu")
         initial = torch.randn(slots_count, heads, value_dim, key_dim, dtype=torch.float32, device="npu")
         # Slot 0 is the null state page and must stay untouched.
-        state_indices = torch.tensor(
-            [[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.int32, device="npu"
-        )
+        state_indices = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.int32, device="npu")
         query_start_loc = torch.tensor([0, 4, 6], dtype=torch.int32, device="npu")
         accepted = torch.tensor([1, 2], dtype=torch.int32, device="npu")
         state = initial.clone()
-        out = ops.gdp_spec_cache(
-            q, k, v, g, beta, state, state_indices, query_start_loc, accepted
-        )
+        out = ops.gdp_spec_cache(q, k, v, g, beta, state, state_indices, query_start_loc, accepted)
 
         reference_state = initial.clone()
         reference_out = torch.empty_like(out)

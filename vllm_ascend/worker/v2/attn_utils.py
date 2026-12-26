@@ -1028,7 +1028,11 @@ def _allocate_kv_cache(
                     break
             if not needs_contig_backing:
                 continue
-            required = desc.offset + (len(desc_names) - 1) * desc.layer_stride + kv_cache_config.num_blocks * layer_kv_cache_spec[desc_names[0]].page_size_bytes
+            required = (
+                desc.offset
+                + (len(desc_names) - 1) * desc.layer_stride
+                + kv_cache_config.num_blocks * layer_kv_cache_spec[desc_names[0]].page_size_bytes
+            )
             contig_backings[desc_idx] = _allocate_int8_cache_tensor(max(required, desc.size), alignment, device)
 
     for desc_idx, kv_cache_tensor in enumerate(kv_cache_config.kv_cache_tensors):

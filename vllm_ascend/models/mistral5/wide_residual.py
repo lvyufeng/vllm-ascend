@@ -48,9 +48,9 @@ def _wide_fused_kernel(
             write_logit = tl.load(write_logit_ptr + s).to(tl.float32)
             retention_logit = tl.load(retention_logit_ptr + s).to(tl.float32)
             write = (2.0 / (1.0 + tl.exp(-write_logit))).to(streams_ptr.dtype.element_ty).to(tl.float32)
-            retention = (1.0 - max_forget / (1.0 + tl.exp(retention_logit))).to(
-                streams_ptr.dtype.element_ty
-            ).to(tl.float32)
+            retention = (
+                (1.0 - max_forget / (1.0 + tl.exp(retention_logit))).to(streams_ptr.dtype.element_ty).to(tl.float32)
+            )
             base = (x * retention).to(streams_ptr.dtype.element_ty).to(tl.float32)
             x = base + update * write
             tl.store(
@@ -59,14 +59,18 @@ def _wide_fused_kernel(
                 mask=mask,
             )
         x = x.to(streams_ptr.dtype.element_ty).to(tl.float32)
-        factor1 = (1.0 / (1.0 + tl.exp(-tl.load(read1_logit_ptr + s).to(tl.float32)))).to(
-            streams_ptr.dtype.element_ty
-        ).to(tl.float32)
+        factor1 = (
+            (1.0 / (1.0 + tl.exp(-tl.load(read1_logit_ptr + s).to(tl.float32))))
+            .to(streams_ptr.dtype.element_ty)
+            .to(tl.float32)
+        )
         mix1 += x * factor1
         if READ2:
-            factor2 = (1.0 / (1.0 + tl.exp(-tl.load(read2_logit_ptr + s).to(tl.float32)))).to(
-                streams_ptr.dtype.element_ty
-            ).to(tl.float32)
+            factor2 = (
+                (1.0 / (1.0 + tl.exp(-tl.load(read2_logit_ptr + s).to(tl.float32))))
+                .to(streams_ptr.dtype.element_ty)
+                .to(tl.float32)
+            )
             mix2 += x * factor2
     mix1 = mix1.to(streams_ptr.dtype.element_ty).to(tl.float32)
     weight1 = tl.load(weight1_ptr + offs, mask=mask, other=0.0).to(tl.float32)

@@ -224,9 +224,7 @@ def test_chunk_forward_pads_odd_value_heads_for_fwd_o(monkeypatch, v_heads, padd
     monkeypatch.setattr("vllm.third_party.flash_linear_attention.ops.utils.SUPPRESS_LEVEL", 0)
     monkeypatch.setattr(torch.ops._C_ascend, "chunk_fwd_o_vllm", fake_fwd_o, raising=False)
 
-    result = chunk.chunk_gated_delta_rule_fwd(
-        q, q, v, g, g, 0.1, initial, True, use_triton_recurrence=True
-    )
+    result = chunk.chunk_gated_delta_rule_fwd(q, q, v, g, g, 0.1, initial, True, use_triton_recurrence=True)
     assert seen == {
         "q_heads": padded_heads,
         "k_heads": padded_heads,

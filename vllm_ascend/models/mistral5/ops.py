@@ -16,9 +16,7 @@ def routed_clamped_relu2(x, limit):
         out = torch.empty_like(x)
         numel = x.numel()
         block = 1024
-        _routed_relu2_kernel[(triton.cdiv(numel, block),)](
-            x, out, numel, limit, BLOCK=block
-        )
+        _routed_relu2_kernel[(triton.cdiv(numel, block),)](x, out, numel, limit, BLOCK=block)
         return out
     clamped = (limit * torch.tanh(x.float() / limit)).to(x.dtype)
     return F.relu(clamped).square()
@@ -44,9 +42,7 @@ def clamped_relu2_dense(x, limit):
         out = torch.empty_like(x)
         numel = x.numel()
         block = 1024
-        _clamped_relu2_dense_kernel[(triton.cdiv(numel, block),)](
-            x, out, numel, limit, BLOCK=block
-        )
+        _clamped_relu2_dense_kernel[(triton.cdiv(numel, block),)](x, out, numel, limit, BLOCK=block)
         return out
     clamped = limit * torch.tanh(x.float() / limit)
     return F.relu(clamped).square().to(x.dtype)
@@ -70,9 +66,7 @@ def gdp_gates(decay_beta, a_log, dt_bias, heads, householder, lower_bound):
     """Fused GDP decay/beta projections from w_decay_beta output."""
     tokens = decay_beta.size(0)
     g = torch.empty((tokens, heads), dtype=torch.float32, device=decay_beta.device)
-    beta = torch.empty(
-        (tokens, heads, householder), dtype=torch.float32, device=decay_beta.device
-    )
+    beta = torch.empty((tokens, heads, householder), dtype=torch.float32, device=decay_beta.device)
     if tokens == 0:
         return g, beta
     block_h = triton.next_power_of_2(heads)
@@ -158,9 +152,7 @@ def causal_conv(x, history, weight):
         # path was 26 ms per GDP layer at 8K prefill tokens.
         inputs = torch.cat((history.t(), x))
         conv_in = inputs.t().unsqueeze(0).contiguous()
-        output = F.conv1d(
-            conv_in, weight.unsqueeze(1), bias=None, groups=weight.size(0)
-        )
+        output = F.conv1d(conv_in, weight.unsqueeze(1), bias=None, groups=weight.size(0))
         output = F.silu(output.squeeze(0).t())
         return output, inputs[1 - weight.size(1) :].t()
     inputs = torch.cat((history.T, x))
@@ -188,6 +180,7 @@ def batch_causal_conv(x, history, weight, num_decodes, prefill_offsets):
 
 def _gdp_decode_ref(q, k, v, log_decay, beta, state):
     """Reference implementation used off NPU and for kernel validation."""
+
     def normalize(x):
         x = x.float()
         return x * torch.rsqrt(x.square().sum(-1, keepdim=True) + 1e-6)
@@ -272,9 +265,7 @@ def _gdp_decode_kernel(
     b_q = b_q * tl.rsqrt(tl.sum(b_q * b_q, axis=0) + 1e-6)
     b_o = tl.sum(b_h * b_q[None, :], axis=1) * scale
     tl.store(out_ptr + r * stride_or + h * stride_oh + offs_v, b_o.to(out_ptr.dtype.element_ty), mask=mask_v)
-    ostate_ptrs = (
-        out_state_ptr + r * stride_osr + h * stride_osh + offs_v[:, None] * stride_osv + offs_k[None, :]
-    )
+    ostate_ptrs = out_state_ptr + r * stride_osr + h * stride_osh + offs_v[:, None] * stride_osv + offs_k[None, :]
     tl.store(ostate_ptrs, b_h.to(out_state_ptr.dtype.element_ty), mask=mask_h)
 
 
@@ -544,9 +535,7 @@ def _gdp_decode_cache_kernel(
     tl.store(cache_ptrs, b_h.to(state_cache_ptr.dtype.element_ty), mask=write_mask)
 
 
-def gdp_decode_cache(
-    q, k, v, log_decay, beta, state_cache, slots, positions, offsets, *, out=None, out_rows=None
-):
+def gdp_decode_cache(q, k, v, log_decay, beta, state_cache, slots, positions, offsets, *, out=None, out_rows=None):
     """Fused decode output/state update operating directly on state_cache."""
     requests, heads, key_dim = q.size(0), q.size(1), q.size(-1)
     value_dim = v.size(-1)
@@ -702,7 +691,9 @@ def _gdp_decode_cache_spec_kernel(
             prediction = tl.sum(b_h * b_k[None, :], axis=1)
             b_v = (b_v - prediction) * b_beta
             b_h = b_h + b_v[:, None] * b_k[None, :]
-        b_q = tl.load(q_ptr + safe_row * stride_qr + h * stride_qh + offs_k, mask=mask_k & valid, other=0.0).to(tl.float32)
+        b_q = tl.load(q_ptr + safe_row * stride_qr + h * stride_qh + offs_k, mask=mask_k & valid, other=0.0).to(
+            tl.float32
+        )
         b_q = b_q * tl.rsqrt(tl.sum(b_q * b_q, axis=0) + 1e-6)
         b_o = tl.sum(b_h * b_q[None, :], axis=1) * scale
         b_o = tl.where(tok_active, b_o, 0.0)
@@ -711,9 +702,7 @@ def _gdp_decode_cache_spec_kernel(
             b_o.to(out_ptr.dtype.element_ty),
             mask=mask_v & valid,
         )
-        out_slot = tl.load(
-            state_indices_ptr + r * stride_si0 + tt * stride_si1, mask=valid, other=0
-        ).to(tl.int64)
+        out_slot = tl.load(state_indices_ptr + r * stride_si0 + tt * stride_si1, mask=valid, other=0).to(tl.int64)
         write_active = tok_active & (out_slot > 0) & (out_slot < num_slots)
         safe_out = tl.where(write_active, out_slot, 0)
         out_ptrs = (
@@ -1137,9 +1126,7 @@ def _combine_multi_token_kernel(
         pair = base + k
         pos = tl.load(inv_ptr + pair).to(tl.int32)
         weight = tl.load(scores_ptr + pair).to(tl.float32)
-        value = tl.load(output_ptr + pos * hidden + offs, mask=mask, other=0.0).to(
-            tl.float32
-        )
+        value = tl.load(output_ptr + pos * hidden + offs, mask=mask, other=0.0).to(tl.float32)
         acc += value * weight
     tl.store(
         result_ptr + tok * hidden + offs,
@@ -1185,17 +1172,11 @@ def combine_tokens(output, order, scores):
         if inv is None or inv.numel() != pairs or inv.device != output.device:
             inv = torch.empty(pairs, dtype=torch.int32, device=output.device)
             block = 256
-            _invert_order_kernel[(triton.cdiv(pairs, block),)](
-                order, inv, pairs, BLOCK=block
-            )
-        result = torch.empty(
-            (num_tokens, hidden), dtype=output.dtype, device=output.device
-        )
+            _invert_order_kernel[(triton.cdiv(pairs, block),)](order, inv, pairs, BLOCK=block)
+        result = torch.empty((num_tokens, hidden), dtype=output.dtype, device=output.device)
         block_h = 256
         grid = (num_tokens, triton.cdiv(hidden, block_h))
-        _combine_multi_token_kernel[grid](
-            output, inv, scores, result, hidden, TOPK=top_k, BLOCK=block_h
-        )
+        _combine_multi_token_kernel[grid](output, inv, scores, result, hidden, TOPK=top_k, BLOCK=block_h)
         return result
     restored = torch.empty_like(output).index_copy_(0, order, output)
     weighted = restored.view(*scores.shape, -1).float() * scores.unsqueeze(-1)

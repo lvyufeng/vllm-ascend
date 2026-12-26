@@ -232,8 +232,7 @@ def chunk_gated_delta_rule_fwd(
     q_o, k_o, v_o, h_o, g_o = q_ascendc, k_ascendc, v_new, h, g_transpose
     if num_v_heads % 2 == 1:
         assert num_v_heads % num_k_heads == 0, (
-            f"chunk_fwd_o_vllm: v heads ({num_v_heads}) must be a multiple of "
-            f"k heads ({num_k_heads})"
+            f"chunk_fwd_o_vllm: v heads ({num_v_heads}) must be a multiple of k heads ({num_k_heads})"
         )
         head_groups = num_v_heads // num_k_heads
         q_o = torch.cat(
