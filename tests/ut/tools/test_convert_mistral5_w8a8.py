@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import regex as re
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
@@ -20,9 +21,7 @@ conv = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = conv
 _SPEC.loader.exec_module(conv)
 
-FULL_PATTERN = (
-    "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
-)
+FULL_PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
 
 
 def _sublayer(pattern: conv.HybridPattern, symbol: str, *, after: int = -1) -> int:
@@ -62,6 +61,8 @@ def _write_checkpoint(root: Path) -> dict[str, object]:
         f"layers.{gdp}.attention.wq.weight": torch.randn(4, 4, dtype=torch.bfloat16),
         f"layers.{dsa}.attention.wq.weight": w1,
         f"layers.{dsa}.attention.wq.qscale_weight": torch.ones(8, 1, dtype=torch.float32),
+        f"layers.{dsa}.attention.wk.weight": w2.clone(),
+        f"layers.{dsa}.attention.wv.weight": w2.clone(),
         f"layers.{dsa}.attention.wo.weight": w2,
         f"layers.{moe}.shared_experts.w1.weight": w1.clone(),
         f"layers.{moe}.shared_experts.w2.weight": w2.clone(),
@@ -86,9 +87,7 @@ def _write_checkpoint(root: Path) -> dict[str, object]:
     save_file(shard1, str(root / shard_names[1]), metadata={"format": "pt"})
     weight_map = {key: shard_names[0] for key in shard0}
     weight_map.update({key: shard_names[1] for key in shard1})
-    total_size = sum(
-        tensor.numel() * tensor.element_size() for tensor in (*shard0.values(), *shard1.values())
-    )
+    total_size = sum(tensor.numel() * tensor.element_size() for tensor in (*shard0.values(), *shard1.values()))
     (root / "consolidated.safetensors.index.json").write_text(
         json.dumps({"metadata": {"total_size": total_size}, "weight_map": weight_map})
     )
@@ -112,7 +111,7 @@ def _load_output(path: Path) -> dict[str, torch.Tensor]:
     result: dict[str, torch.Tensor] = {}
     for shard in sorted(set(index["weight_map"].values())):
         with safe_open(str(path / shard), framework="pt", device="cpu") as handle:
-            for key in handle.keys():
+            for key in handle.offset_keys():
                 result[key] = handle.get_tensor(key)
     return result
 
@@ -189,24 +188,31 @@ def test_convert_checkpoint_all_groups(tmp_path):
     moe = meta["moe"]
     dense = meta["dense"]
 
-    assert conv.main(
-        [
-            str(input_dir),
-            str(output_dir),
-            "--groups",
-            "all",
-            "--scale-dtype",
-            "bfloat16",
-            "--max-shard-size-bytes",
-            "512",
-            "--quiet",
-        ]
-    ) == 0
+    assert (
+        conv.main(
+            [
+                str(input_dir),
+                str(output_dir),
+                "--groups",
+                "all",
+                "--scale-dtype",
+                "bfloat16",
+                "--max-shard-size-bytes",
+                "512",
+                "--error-stats",
+                "--quiet",
+            ]
+        )
+        == 0
+    )
 
     assert (output_dir / "params.json").is_file()
     assert (output_dir / "configuration.json").is_file()
     assert (output_dir / "tekken.json").is_file()
     assert (output_dir / "w8a8_conversion_manifest.json").is_file()
+    manifest = json.loads((output_dir / "w8a8_conversion_manifest.json").read_text())
+    assert manifest["reconstruction_error"]
+    assert all("relative_l2_error" in entry for entry in manifest["reconstruction_error"].values())
     index = json.loads((output_dir / "consolidated.safetensors.index.json").read_text())
     assert set(index["metadata"]) == {"total_size"}
     assert index["metadata"]["total_size"] > 0
@@ -291,17 +297,17 @@ def test_convert_checkpoint_experts_only_and_dry_run(tmp_path):
     dsa = meta["dsa"]
     moe = meta["moe"]
 
-    dry = conv.convert_checkpoint(
-        input_dir, output_dir, groups=frozenset({"experts"}), dry_run=True
-    )
+    dry = conv.convert_checkpoint(input_dir, output_dir, groups=frozenset({"experts"}), dry_run=True)
     assert dry["dry_run"] is True
     assert not output_dir.exists()
     assert dry["stats"]["target_weights_planned"] == 2
     assert dry["stats"]["quantized_weights"]["experts"] == 2
+    assert dry["stats"]["output_bytes"] > 0
+    assert dry["stats"]["estimated_output_bytes"] == dry["stats"]["output_bytes"]
 
-    assert conv.convert_checkpoint(
-        input_dir, output_dir, groups=frozenset({"experts"}), overwrite=False
-    )
+    manifest = conv.convert_checkpoint(input_dir, output_dir, groups=frozenset({"experts"}))
+    assert manifest["stats"]["output_bytes"] == dry["stats"]["output_bytes"]
+    assert "reconstruction_error" not in manifest
     output = _load_output(output_dir)
     assert output[f"layers.{moe}.experts.0.w1.weight"].dtype == torch.int8
     assert output[f"layers.{dsa}.attention.wq.weight"].dtype == torch.bfloat16
@@ -309,28 +315,168 @@ def test_convert_checkpoint_experts_only_and_dry_run(tmp_path):
     description = json.loads((output_dir / "quant_model_description.json").read_text())
     assert description["model_quant_type"] == "W8A8_DYNAMIC"
     attention_block = pattern.sublayer_blocks[dsa]
-    assert (
-        description[f"model.layers.{attention_block}.self_attn.wq.weight"]
-        == "FLOAT"
-    )
-    assert not any(
-        value == "W8A8_DYNAMIC" and "self_attn" in key
-        for key, value in description.items()
-    )
+    assert description[f"model.layers.{attention_block}.self_attn.wq.weight"] == "FLOAT"
+    assert not any(value == "W8A8_DYNAMIC" and "self_attn" in key for key, value in description.items())
 
-    # Non-empty output directory is protected unless --overwrite is given.
+    # Non-empty output directories are never deleted or overwritten.
     with pytest.raises(conv.ConversionError, match="not empty"):
+        conv.convert_checkpoint(input_dir, output_dir, groups=frozenset({"experts"}))
+    assert (output_dir / "w8a8_conversion_manifest.json").is_file()
+
+    # Matching one expert key excludes the whole per-block expert group.
+    excluded_dir = tmp_path / "excluded"
+    conv.convert_checkpoint(
+        input_dir,
+        excluded_dir,
+        groups=frozenset({"experts", "shared"}),
+        exclude_regex=(re.compile(r"experts\.0\.w2"),),
+    )
+    output = _load_output(excluded_dir)
+    assert output[f"layers.{moe}.shared_experts.w1.weight"].dtype == torch.int8
+    assert output[f"layers.{moe}.experts.0.w2.weight"].dtype == torch.uint8
+    assert output[f"layers.{moe}.experts.0.w2.weight_scale"].dtype == torch.uint8
+    assert output[f"layers.{moe}.experts.0.w1.weight"].dtype == torch.uint8
+    assert output[f"layers.{moe}.experts.0.w1.weight_scale"].dtype == torch.uint8
+
+
+def test_output_directory_safety(tmp_path):
+    input_dir = tmp_path / "input"
+    _write_checkpoint(input_dir)
+
+    with pytest.raises(conv.ConversionError, match="must not contain"):
+        conv.convert_checkpoint(input_dir, input_dir / "out", groups=frozenset({"experts"}))
+    assert not (input_dir / "out").exists()
+
+    output_dir = tmp_path / "nonempty"
+    output_dir.mkdir()
+    sentinel = output_dir / "keep.txt"
+    sentinel.write_text("keep")
+    with pytest.raises(conv.ConversionError, match="not empty"):
+        conv.convert_checkpoint(input_dir, output_dir, groups=frozenset({"experts"}))
+    assert sorted(path.name for path in output_dir.iterdir()) == ["keep.txt"]
+    assert sentinel.read_text() == "keep"
+
+
+def test_exclusions_keep_atomic_groups_together(tmp_path):
+    input_dir = tmp_path / "input"
+    meta = _write_checkpoint(input_dir)
+    pattern = meta["pattern"]
+    dsa = meta["dsa"]
+    moe = meta["moe"]
+    dense = meta["dense"]
+
+    qkv_dir = tmp_path / "qkv"
+    conv.convert_checkpoint(
+        input_dir,
+        qkv_dir,
+        groups=frozenset({"attention"}),
+        exclude_regex=(re.compile(rf"layers\.{dsa}\.attention\.wq"),),
+    )
+    output = _load_output(qkv_dir)
+    for leaf in ("wq", "wk", "wv"):
+        assert output[f"layers.{dsa}.attention.{leaf}.weight"].dtype == torch.bfloat16
+        assert f"layers.{dsa}.attention.{leaf}.weight_scale" not in output
+    assert output[f"layers.{dsa}.attention.wo.weight"].dtype == torch.int8
+
+    wo_dir = tmp_path / "wo"
+    conv.convert_checkpoint(
+        input_dir,
+        wo_dir,
+        groups=frozenset({"attention"}),
+        exclude_regex=(re.compile(rf"layers\.{dsa}\.attention\.wo"),),
+    )
+    output = _load_output(wo_dir)
+    assert output[f"layers.{dsa}.attention.wo.weight"].dtype == torch.bfloat16
+    assert output[f"layers.{dsa}.attention.wq.weight"].dtype == torch.int8
+
+    block_dir = tmp_path / "block"
+    conv.convert_checkpoint(
+        input_dir,
+        block_dir,
+        groups=frozenset(conv.SUPPORTED_GROUPS),
+        exclude_blocks=frozenset({pattern.sublayer_blocks[moe]}),
+    )
+    output = _load_output(block_dir)
+    assert output[f"layers.{moe}.experts.0.w1.weight"].dtype == torch.uint8
+    assert output[f"layers.{moe}.shared_experts.w1.weight"].dtype == torch.bfloat16
+    assert output[f"layers.{dsa}.attention.wq.weight"].dtype == torch.bfloat16
+    assert output[f"layers.{dense}.ffn.ffn.w1.weight"].dtype == torch.int8
+
+    with pytest.raises(conv.ConversionError, match="No quantizable"):
         conv.convert_checkpoint(
-            input_dir, output_dir, groups=frozenset({"experts"}), overwrite=False
+            input_dir,
+            tmp_path / "none1",
+            groups=frozenset({"experts"}),
+            exclude_blocks=frozenset({pattern.sublayer_blocks[moe]}),
         )
-    assert conv.convert_checkpoint(
+    with pytest.raises(conv.ConversionError, match="No quantizable"):
+        conv.convert_checkpoint(
+            input_dir,
+            tmp_path / "none2",
+            groups=frozenset({"experts"}),
+            exclude_regex=(re.compile(r"experts"),),
+            dry_run=True,
+        )
+
+
+def test_rejects_incompatible_source_and_invalid_values(tmp_path):
+    with pytest.raises(conv.ConversionError, match="NaN or Inf"):
+        conv.quantize_w8a8_symmetric(torch.tensor([[float("nan"), 1.0]]))
+    with pytest.raises(conv.ConversionError, match="NaN or Inf"):
+        conv.quantize_w8a8_symmetric(torch.tensor([[float("inf"), 1.0]]))
+    with pytest.raises(conv.ConversionError, match="Unsupported weight_scale dtype"):
+        conv.quantize_w8a8_symmetric(torch.ones(1, 2), scale_dtype=torch.float16)
+    with pytest.raises(conv.ConversionError, match="uint8"):
+        conv.dequantize_mxfp4_e8m0(
+            torch.zeros(1, 16, dtype=torch.uint8),
+            torch.ones(1, 1, dtype=torch.float32),
+        )
+
+    input_dir = tmp_path / "input"
+    meta = _write_checkpoint(input_dir)
+    shard_path = input_dir / "consolidated-00002-of-00002.safetensors"
+    with safe_open(str(shard_path), framework="pt", device="cpu") as handle:
+        keys = handle.keys()
+        tensors = {key: handle.get_tensor(key) for key in keys}
+    tensors[f"layers.{meta['moe']}.experts.0.w1.weight"] = torch.zeros(8, 16, dtype=torch.bfloat16)
+    save_file(tensors, str(shard_path), metadata={"format": "pt"})
+    with pytest.raises(conv.ConversionError, match="packed MXFP4"):
+        conv.convert_checkpoint(
+            input_dir,
+            tmp_path / "bad-dtype",
+            groups=frozenset({"experts"}),
+            dry_run=True,
+        )
+
+    index_path = input_dir / "consolidated.safetensors.index.json"
+    index = json.loads(index_path.read_text())
+    index["weight_map"]["layers.0.missing.weight"] = "consolidated-00001-of-00002.safetensors"
+    index_path.write_text(json.dumps(index))
+    with pytest.raises(conv.ConversionError, match="missing from shard"):
+        conv.convert_checkpoint(
+            input_dir,
+            tmp_path / "missing",
+            groups=frozenset({"experts"}),
+            dry_run=True,
+        )
+
+
+def test_reconstruction_error_stats_are_optional(tmp_path):
+    input_dir = tmp_path / "input"
+    meta = _write_checkpoint(input_dir)
+    output_dir = tmp_path / "output"
+
+    result = conv.convert_checkpoint(
         input_dir,
         output_dir,
         groups=frozenset({"experts"}),
-        exclude_regex=(__import__("re").compile(r"experts\.0\.w2"),),
-        overwrite=True,
+        error_stats=True,
     )
-    output = _load_output(output_dir)
-    assert output[f"layers.{moe}.experts.0.w2.weight"].dtype == torch.uint8
-    assert output[f"layers.{moe}.experts.0.w2.weight_scale"].dtype == torch.uint8
-    assert output[f"layers.{moe}.experts.0.w1.weight"].dtype == torch.int8
+    block = str(meta["pattern"].sublayer_blocks[meta["moe"]])
+    assert set(result["reconstruction_error"]) == {block}
+    stats = result["reconstruction_error"][block]
+    assert stats["numel"] == 8 * 32 + 4 * 32
+    assert stats["max_abs_error"] >= 0.0
+    assert 0.0 <= stats["relative_l1_error"] < 1.0
+    manifest = json.loads((output_dir / "w8a8_conversion_manifest.json").read_text())
+    assert manifest["reconstruction_error"] == result["reconstruction_error"]

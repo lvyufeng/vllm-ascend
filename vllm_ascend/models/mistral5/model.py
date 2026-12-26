@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Mistral 5 Nano BF16 text decoder."""
+"""Mistral 5 Nano text decoder for MXFP4 and W8A8_DYNAMIC checkpoints."""
 
 from unittest.mock import patch
 
@@ -12,6 +12,7 @@ from vllm.models.mistral.mistral5.nvidia import model as mistral5  # type: ignor
 from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-found]
 
 from .attention import NanoGDP
+from .config import validate_mistral5_quant_config
 from .moe import NanoExperts, NanoFFN, fuse_moe_allreduce
 from .ops import copy_expert_shard, dequantize_expert_shard
 from .sparse_mqa import NanoSparseMQA
@@ -20,9 +21,25 @@ from .wide_residual import install as install_wide_residual
 _MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
 
 
+def _validate_channel_param(tensor: torch.Tensor, raw_name: str) -> None:
+    """Check checkpoint data on the host, before copying into BF16 parameters."""
+    if tensor.dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError(f"Unexpected W8A8 channel parameter dtype for {raw_name}: {tensor.dtype}")
+    if tensor.ndim != 2 or tensor.shape[1] != 1:
+        raise ValueError(f"Expected W8A8 shape [rows, 1] for {raw_name}, got {tuple(tensor.shape)}")
+    if raw_name.endswith(".weight_offset"):
+        if torch.count_nonzero(tensor).item():
+            raise ValueError(f"Non-zero W8A8 weight offset is not supported: {raw_name}")
+    else:
+        scale = tensor.to(torch.bfloat16)
+        if not (torch.isfinite(scale) & (scale > 0)).all().item():
+            raise ValueError(f"Expected finite positive W8A8 scales for {raw_name}")
+
+
 class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
         install_wide_residual()
+        validate_mistral5_quant_config(getattr(vllm_config, "quant_config", None))
         from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 
         config = vllm_config.model_config.hf_text_config
@@ -63,6 +80,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
 
     @torch.no_grad()
     def load_weights(self, weights):
+        """Stream TP shards, using the allocated parameter dtype to select each expert path."""
         from .mtp import cache_mtp_weight, clear_mtp_weight_cache
 
         clear_mtp_weight_cache()
@@ -75,10 +93,12 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
         pending: dict[tuple[str, int], tuple[str, torch.Tensor | torch.Size]] = {}
         pending_bytes = 0
         params = dict(self.named_parameters())
+        mapper = self._packed_weights_mapper()
+        seen = set()
 
         def text_weights():
+            """Send text shards to vLLM, caching the draft and loading expert shards directly."""
             nonlocal pending_bytes
-            seen = set()
             for raw_name, tensor in weights:
                 if raw_name.startswith("mtp_"):
                     cache_mtp_weight(raw_name, tensor)
@@ -90,21 +110,40 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                     if name in seen:
                         raise ValueError(f"Duplicate Nano text weight {raw_name}")
                     seen.add(name)
-                    if tensor.dtype not in (torch.bfloat16, torch.float32, torch.int8):
+                    # Use the same layer-specific mapping as AutoWeightsLoader:
+                    # wq belongs to qkv_proj on DSA but wqkv_gate on GDP.
+                    target = params.get(mapper.map_name(name) if mapper is not None else name)
+                    if tensor.dtype == torch.int8:
+                        if not name.endswith(".weight"):
+                            raise ValueError(f"Unexpected int8 text scale for {raw_name}")
+                        if tensor.ndim != 2:
+                            raise ValueError(f"Expected 2-D int8 text weight for {raw_name}, got {tuple(tensor.shape)}")
+                        if target is None or target.dtype != torch.int8:
+                            raise ValueError(f"Unexpected int8 text weight {raw_name} for parameter {name}")
+                    elif tensor.dtype not in (torch.bfloat16, torch.float32):
                         raise ValueError(f"Unexpected text weight dtype for {raw_name}: {tensor.dtype}")
-                    if tensor.dtype == torch.int8 and not name.endswith(".weight"):
-                        raise ValueError(f"Unexpected int8 text scale for {raw_name}")
+                    elif target is not None and target.dtype == torch.int8 and name.endswith(".weight"):
+                        raise ValueError(f"Expected int8 W8A8 weight for {name}, got {tensor.dtype} from {raw_name}")
+                    if name.endswith((".weight_scale", ".weight_offset")):
+                        _validate_channel_param(tensor, raw_name)
                     yield name, tensor
                     continue
 
-                prefix, suffix = name.split(".experts.")
-                expert, projection, leaf = suffix.split(".")
+                prefix, _, suffix = name.partition(".experts.")
+                components = suffix.split(".")
+                if len(components) != 3:
+                    raise ValueError(f"Malformed expert weight name {raw_name}")
+                expert, projection, leaf = components
+                if projection not in ("w1", "w2"):
+                    raise ValueError(f"Unexpected Nano expert projection {raw_name}")
                 destination = f"{prefix}.experts.{projection}"
                 index = int(expert)
                 if not 0 <= index < self.num_routed_experts:
                     raise ValueError(f"Invalid expert index in {raw_name}")
                 target_param = params.get(destination)
-                if target_param is not None and target_param.dtype == torch.int8:
+                if target_param is None:
+                    raise ValueError(f"Unknown expert projection parameter {destination} in {raw_name}")
+                if target_param.dtype == torch.int8:
                     # W8A8_DYNAMIC ModelSlim experts: keep int8 weights and
                     # per-output-channel scales; TP splits output rows for w1
                     # and input columns for w2, matching the BF16 path.
@@ -135,8 +174,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                         target.copy_(shard)
                         loaded_expert_params.add(destination)
                     else:
-                        if tensor.dtype not in (torch.bfloat16, torch.float32):
-                            raise ValueError(f"Unexpected W8A8 expert scale dtype for {raw_name}: {tensor.dtype}")
+                        _validate_channel_param(tensor, raw_name)
                         part = leaf.removeprefix("weight_")
                         scale_name = f"{prefix}.experts.{projection}_{part}"
                         scale_param = params.get(scale_name)
@@ -152,8 +190,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                             local = flat
                         if target.numel() != local.numel():
                             raise ValueError(
-                                f"Unexpected W8A8 {leaf} size for {raw_name}: "
-                                f"{local.numel()} vs {target.numel()}"
+                                f"Unexpected W8A8 {leaf} size for {raw_name}: {local.numel()} vs {target.numel()}"
                             )
                         target.copy_(local.to(dtype=target.dtype))
                         loaded_expert_params.add(scale_name)
@@ -162,6 +199,12 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                         loaded_experts.add(key)
                     continue
 
+                if target_param.dtype != torch.bfloat16:
+                    raise ValueError(f"Unsupported expert parameter dtype {target_param.dtype} at {destination}")
+                if tensor.dtype == torch.int8:
+                    raise ValueError(
+                        f"Unexpected int8 expert tensor {raw_name} for BF16 fallback experts at {destination}"
+                    )
                 key = (destination, index)
                 previous = pending.get(key)
                 if (
@@ -197,7 +240,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                 target.copy_(dequantize_expert_shard(weight, scale))
                 loaded_experts.add(key)
 
-        loaded = AutoWeightsLoader(self).load_weights(text_weights(), mapper=self._packed_weights_mapper())
+        loaded = AutoWeightsLoader(self).load_weights(text_weights(), mapper=mapper)
         expected = self.num_moe_layers * self.num_routed_experts * 2
         if pending or len(loaded_experts) != expected:
             raise ValueError(
@@ -208,6 +251,12 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
         # Pixtral consumes the inner loader's result, so the outer default loader
         # cannot detect missing parameters or a partially filled QKV/conv stack.
         missing = params.keys() - loaded
+        if mapper is not None:
+            for raw_prefix, (packed_prefix, _) in mapper.orig_to_new_stacked.items():
+                if packed_prefix.endswith(".qkv_proj."):
+                    for suffix in ("weight", "weight_scale", "weight_offset"):
+                        if packed_prefix + suffix in params and raw_prefix + suffix not in seen:
+                            missing.add(raw_prefix + suffix)
         for name, module in self.named_modules():
             if isinstance(module, StackedColumnParallelLinear):
                 missing.update(f"{name}.{shard}" for shard in module.pop_missing_shards())

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+from collections.abc import Iterable
+
 import torch
 from vllm.config import CompilationMode, CUDAGraphMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
@@ -56,9 +58,11 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
             method = getattr(spec, "method", None)
             method = getattr(method, "value", method)
             draft_cfg = getattr(spec, "draft_model_config", None)
-            archs = getattr(draft_cfg, "architectures", None) or getattr(
-                getattr(draft_cfg, "hf_config", None), "architectures", None
-            ) or []
+            archs = (
+                getattr(draft_cfg, "architectures", None)
+                or getattr(getattr(draft_cfg, "hf_config", None), "architectures", None)
+                or []
+            )
             if str(method).lower() != "mtp" or "Mistral5MTP" not in archs:
                 raise ValueError("Nano only supports --speculative-config method=mtp with a Mistral5MTP draft")
         if cache.enable_prefix_caching:
@@ -105,6 +109,87 @@ def register_mistral5_config():
 
 def quant_prefix_for_description(prefix: str) -> str:
     """Map a vLLM module prefix to the checkpoint quant-description namespace."""
-    if prefix.startswith("language_model."):
-        return prefix.removeprefix("language_model.")
-    return prefix
+    return prefix.removeprefix("language_model.")
+
+
+_W8A8_DYNAMIC = "W8A8_DYNAMIC"
+_FLOAT = "FLOAT"
+_QUANT_PARAM_SUFFIXES = ("weight", "weight_scale", "weight_offset")
+
+
+def _quant_description(quant_config) -> dict | None:
+    """Return a validated ModelSlim description, or None for BF16 loading."""
+    description = getattr(quant_config, "quant_description", None)
+    if not isinstance(description, dict):
+        return None
+    model_quant_type = description.get("model_quant_type")
+    if model_quant_type is not None and model_quant_type != _W8A8_DYNAMIC:
+        raise ValueError(
+            "Ascend Mistral 5 only supports ModelSlim "
+            f"{_W8A8_DYNAMIC} checkpoints, got model_quant_type={model_quant_type!r}"
+        )
+    return description
+
+
+def validate_mistral5_quant_config(quant_config) -> None:
+    """Reject unsupported ModelSlim recipes before model layers are built."""
+    description = _quant_description(quant_config)
+    if not description:
+        return
+    for key in description:
+        stem, _, leaf = key.rpartition(".")
+        if leaf == "weight" or (leaf in _QUANT_PARAM_SUFFIXES and f"{stem}.weight" not in description):
+            _quant_entry_state(description, stem)
+
+
+def _quant_entry_state(description: dict, stem: str) -> str:
+    weight, scale, offset = (description.get(f"{stem}.{suffix}") for suffix in _QUANT_PARAM_SUFFIXES)
+    if weight is None and scale is None and offset is None:
+        return "missing"
+    if weight == _FLOAT:
+        if (scale is None and offset is None) or (scale == _FLOAT and offset == _FLOAT):
+            return "float"
+        raise ValueError(
+            f"Malformed quantization description for {stem}: a FLOAT weight cannot carry quantized scale/offset entries"
+        )
+    if weight == _W8A8_DYNAMIC:
+        if scale != _W8A8_DYNAMIC or offset != _W8A8_DYNAMIC:
+            raise ValueError(
+                f"Incomplete {_W8A8_DYNAMIC} description for {stem}: "
+                "weight, weight_scale and weight_offset must all be W8A8_DYNAMIC"
+            )
+        return "w8a8"
+    if weight is None:
+        raise ValueError(f"Incomplete quantization description for {stem}: missing weight entry")
+    raise ValueError(
+        f"Unsupported quantization type {weight!r} for {stem}; "
+        f"Mistral 5 Nano supports {_FLOAT} fallback or {_W8A8_DYNAMIC}"
+    )
+
+
+def resolve_w8a8_group(quant_config, prefix: str, shard_names: Iterable[str]) -> bool:
+    """Validate one linear group and return whether it uses W8A8_DYNAMIC.
+
+    A group is all-or-nothing: every shard must be W8A8_DYNAMIC with matching
+    scale/offset entries, or every shard must be unquantized (FLOAT/absent).
+    """
+    description = _quant_description(quant_config)
+    if description is None:
+        return False
+    base = quant_prefix_for_description(prefix)
+    state = None
+    for shard in shard_names:
+        stem = f"{base}.{shard}"
+        current = _quant_entry_state(description, stem)
+        if state is not None and current != state:
+            raise ValueError(f"Mixed quantization states for {base}: expected {state}, got {current} for {stem}")
+        state = current
+    return state == "w8a8"
+
+
+def resolve_w8a8_experts(quant_config, prefix: str | None, num_experts: int) -> bool:
+    """Validate all ``num_experts * (w1, w2)`` entries of a routed expert group."""
+    if not prefix:
+        return False
+    shards = (f"{index}.{projection}" for index in range(num_experts) for projection in ("w1", "w2"))
+    return resolve_w8a8_group(quant_config, prefix, shards)

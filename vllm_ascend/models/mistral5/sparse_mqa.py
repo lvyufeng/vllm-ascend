@@ -19,7 +19,6 @@ import torch
 import torch.nn.functional as F
 import torch_npu
 from torch import nn
-from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
@@ -39,7 +38,7 @@ from vllm_ascend.attention.attention_v1 import (
 )
 from vllm_ascend.core.kv_cache_interface import AscendPackedAttentionSpec
 
-from .config import quant_prefix_for_description
+from .config import resolve_w8a8_group
 
 _MQA_HEAD_DIM = 256
 _INDEXER_HEAD_DIM = 128
@@ -149,9 +148,7 @@ class NanoIndexer(nn.Module):
         self.k_norm = LayerNorm(self.head_dim, eps=eps)
         self.weights_scale = self.head_dim**-0.5 * self.n_heads**-0.5
 
-    def project(
-        self, hidden_states: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def project(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         q_in = self.q_input_norm(hidden_states)
         q, _ = self.wq_b(q_in)
         q = q.view(-1, self.n_heads, self.head_dim)
@@ -173,9 +170,7 @@ class AscendMistral5SparseMQACacheSpec(AscendPackedAttentionSpec):
 
     @property
     def state_content_size_bytes(self) -> int:
-        return (
-            self.head_size + self.head_size_v + _INDEXER_HEAD_DIM
-        ) * get_dtype_size(self.dtype)
+        return (self.head_size + self.head_size_v + _INDEXER_HEAD_DIM) * get_dtype_size(self.dtype)
 
     def get_packed_cache_layout(
         self, kernel_block_size: int
@@ -302,12 +297,7 @@ class AscendMistral5SparseMQABackendImpl(AttentionImpl):
         if block_tables is None:
             block_tables = getattr(attn_metadata, "block_table", None)
         slot_mapping = getattr(attn_metadata, "slot_mapping", None)
-        if (
-            query_start_loc is None
-            or seq_lens is None
-            or block_tables is None
-            or slot_mapping is None
-        ):
+        if query_start_loc is None or seq_lens is None or block_tables is None or slot_mapping is None:
             raise RuntimeError(
                 "Mistral 5 sparse MQA needs query_start_loc, seq_lens, "
                 "block_tables and slot_mapping in its attention metadata"
@@ -331,9 +321,7 @@ class AscendMistral5SparseMQABackendImpl(AttentionImpl):
         seq_lens_i32 = seq_lens[:num_reqs].to(torch.int32).contiguous()
         if seq_lens_i32.device != target_device:
             seq_lens_i32 = seq_lens_i32.to(target_device).contiguous()
-        actual_query = (
-            query_start_loc[1 : num_reqs + 1].to(torch.int32).contiguous()
-        )
+        actual_query = query_start_loc[1 : num_reqs + 1].to(torch.int32).contiguous()
         if actual_query.device != target_device:
             actual_query = actual_query.to(target_device).contiguous()
         slot_mapping = slot_mapping[:num_tokens]
@@ -367,9 +355,7 @@ class AscendMistral5SparseMQABackendImpl(AttentionImpl):
         if num_tokens <= 0:
             return output.fill_(0)
 
-        metadata = self._unpack_metadata(
-            attn_metadata, num_tokens, device=query.device
-        )
+        metadata = self._unpack_metadata(attn_metadata, num_tokens, device=query.device)
         if metadata is None:
             return output.fill_(0)
         block_table, seq_lens, actual_query, slot_mapping = metadata
@@ -396,17 +382,13 @@ class AscendMistral5SparseMQABackendImpl(AttentionImpl):
             raise RuntimeError("Mistral 5 sparse MQA requires indexer projections")
         indexer_q, indexer_k, indexer_weights = pending
         if indexer_q.shape[0] < num_tokens:
-            raise RuntimeError(
-                f"Indexer produced {indexer_q.shape[0]} query rows, need {num_tokens}"
-            )
+            raise RuntimeError(f"Indexer produced {indexer_q.shape[0]} query rows, need {num_tokens}")
         indexer_q = indexer_q[:num_tokens]
         indexer_k = indexer_k[:num_tokens]
         indexer_weights = indexer_weights[:num_tokens]
 
         # Store K/V and the indexer key in the same paged block table.
-        _write_sparse_mqa_cache(
-            key, value, indexer_k, kv_tensor, indexer_tensor, slot_mapping, num_tokens
-        )
+        _write_sparse_mqa_cache(key, value, indexer_k, kv_tensor, indexer_tensor, slot_mapping, num_tokens)
 
         topk_result = torch_npu.npu_lightning_indexer(
             query=indexer_q,
@@ -456,20 +438,10 @@ def _layer_quant_config(quant_config, prefix: str, shard_names: tuple[str, ...])
 
     A W8A8 ModelSlim checkpoint may quantize only the routed experts.  The
     packed ``qkv_proj`` lookup requires all fused shard keys to exist, so
-    absent attention entries must be treated as an unquantized layer instead
-    of passing the config down.
+    absent or FLOAT attention groups fall back to an unquantized layer.  A
+    partially described or mixed group is rejected instead of being guessed.
     """
-    if quant_config is None:
-        return None
-    description = getattr(quant_config, "quant_description", None)
-    if not isinstance(description, dict):
-        return quant_config
-    prefix = quant_prefix_for_description(prefix)
-    for shard in shard_names:
-        key = f"{prefix}.{shard}.weight"
-        if description.get(key) not in (None, "FLOAT"):
-            return quant_config
-    return None
+    return quant_config if resolve_w8a8_group(quant_config, prefix, shard_names) else None
 
 
 class NanoSparseMQA(nn.Module):
@@ -500,9 +472,7 @@ class NanoSparseMQA(nn.Module):
         kv_size = self.qkv_proj.num_kv_heads * dim
         self.sizes = (self.qkv_proj.num_heads * dim, kv_size, kv_size)
         self.indexer = (
-            NanoIndexer(vllm_config=vllm_config, config=config, prefix=f"{prefix}.indexer")
-            if has_indexer
-            else None
+            NanoIndexer(vllm_config=vllm_config, config=config, prefix=f"{prefix}.indexer") if has_indexer else None
         )
         self.attn = Attention(
             self.qkv_proj.num_heads,
@@ -533,11 +503,7 @@ class NanoSparseMQA(nn.Module):
         qkv, _ = self.qkv_proj(hidden_states)
         query, key, value = qkv.split(self.sizes, dim=-1)
         if self.indexer is not None:
-            indexer_input = (
-                normed_hidden_states
-                if normed_hidden_states is not None
-                else hidden_states
-            )
+            indexer_input = normed_hidden_states if normed_hidden_states is not None else hidden_states
             indexer_q, indexer_k, indexer_weights = self.indexer.project(indexer_input)
             self.attn.impl._pending_indexer = (indexer_q, indexer_k, indexer_weights)
         else:

@@ -247,13 +247,10 @@ UPDATED_PACKED_MODULES_MAPPING: dict[str, dict[str, list[str]]] = {
 QUANT_MODEL_PREFIX_MAPPINGS = {
     # Mistral 5 / Pixtral wraps the causal LM under ``language_model`` while
     # the conversion description keeps the text-backbone namespace
-    # (``model.layers.*`` / ``lm_head.*``).
+    # (``model.layers.*`` / ``lm_head.*``).  Multimodal Mistral 5 configs use
+    # the top-level ``pixtral`` model type; that alias is resolved explicitly
+    # in ``_resolve_quant_model_type`` so other Pixtral models are unaffected.
     "mistral5": {
-        "language_model.model.": "model.",
-        "language_model.lm_head.": "lm_head.",
-        "language_model.lm_head": "lm_head",
-    },
-    "pixtral": {
         "language_model.model.": "model.",
         "language_model.lm_head.": "lm_head.",
         "language_model.lm_head": "lm_head",
@@ -287,6 +284,20 @@ QUANT_MODEL_PREFIX_MAPPINGS = {
         "lm_head": "head",
     },
 }
+
+
+def _resolve_quant_model_type(model_config) -> str | None:
+    """Resolve the quantization namespace without changing other Pixtral models."""
+    hf_config = model_config.hf_config
+    model_type = hf_config.model_type
+    if model_type != "pixtral":
+        return model_type
+    text_config = getattr(model_config, "hf_text_config", None) or getattr(hf_config, "text_config", None)
+    if getattr(text_config, "model_type", None) == "mistral5" or "Mistral5ForConditionalGeneration" in (
+        getattr(hf_config, "architectures", None) or ()
+    ):
+        return "mistral5"
+    return model_type
 
 
 QUANT_MODEL_SUBSTR_MAPPINGS = {
@@ -920,7 +931,7 @@ class AscendModelSlimConfig(QuantizationConfig):
         )
 
         vllm_config = get_current_vllm_config()
-        model_type = vllm_config.model_config.hf_config.model_type
+        model_type = _resolve_quant_model_type(vllm_config.model_config)
 
         if model_type in ["minimax", "minimax_m2"]:
             # Adapt to Minimax architecture: update layer names to MoE convention
