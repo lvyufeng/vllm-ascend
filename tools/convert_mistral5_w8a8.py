@@ -551,6 +551,8 @@ def convert_checkpoint(
         }
 
     if output_dir.exists():
+        if not output_dir.is_dir():
+            raise ConversionError(f"Output path is not a directory: {output_dir}")
         if not overwrite:
             if any(output_dir.iterdir()):
                 raise ConversionError(
@@ -558,7 +560,14 @@ def convert_checkpoint(
                     "(pass --overwrite to replace it)"
                 )
         else:
-            shutil.rmtree(output_dir)
+            # Remove children instead of the directory itself: on network
+            # filesystems (e.g. NFS) an immediate rmdir() after unlinking the
+            # last child can transiently fail with ENOTEMPTY.
+            for child in sorted(output_dir.iterdir()):
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
     output_dir.mkdir(parents=True, exist_ok=True)
     copied_files = copy_non_weight_files(input_dir, output_dir)
     writer = OutputShardWriter(output_dir, prefix, max_shard_bytes)
