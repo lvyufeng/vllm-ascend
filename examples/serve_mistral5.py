@@ -123,9 +123,9 @@ def private_config(key: Path) -> Path:
     if config.is_symlink():
         raise ValueError("Refusing a symlink for the private configuration")
     # JSON is valid YAML; quote the key even if it looks like a YAML scalar.
-    with tempfile.NamedTemporaryFile("w", dir=key.parent, delete=False) as handle:
-        json.dump({"api-key": [token]}, handle)
-    Path(handle.name).replace(config)
+    with tempfile.NamedTemporaryFile("w", dir=key.parent, delete=False) as config_file:
+        json.dump({"api-key": [token]}, config_file)
+    Path(config_file.name).replace(config)
     return config
 
 

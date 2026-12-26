@@ -157,7 +157,7 @@ async def metrics(client) -> dict[str, float]:
     async with client.get("/metrics", timeout=aiohttp.ClientTimeout(total=10), allow_redirects=False) as response:
         response.raise_for_status()
         lines = (await response.text()).splitlines()
-    values = {}
+    values: dict[str, float] = {}
     for line in lines:
         if not line.startswith("vllm:") or f'model_name="{MODEL}"' not in line:
             continue
