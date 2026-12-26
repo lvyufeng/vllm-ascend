@@ -274,6 +274,7 @@ nav:
         - Other Models:
             - tutorials/models/SigLIP2.md
             - tutorials/models/Step-5-Preview.md
+            - tutorials/models/Mistral5.md
             - tutorials/models/Gemma4.md
             - tutorials/models/MuseGlimmer.md
             - tutorials/models/PaddleOCR-VL.md

@@ -1,0 +1,499 @@
+# Mistral 5 Nano: NemoChonk (Experimental)
+
+## 1 Introduction
+
+Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) is a sparse Mixture-of-Experts model with multimodal capability. This implementation and guide cover only its text path. Its text backbone combines gated delta-product (GDP) blocks with sparse MQA and indexer attention blocks, and includes native MTP-3 speculative decoding. The checkpoint stores routed experts as packed MXFP4 (E2M1 values with UE8M0 block scales), attention and dense weights in BF16, and some unquantized weights such as the router in FP32.
+
+This guide covers single-node text-only deployment on 4 × Ascend 910C devices (A3, 8 dies total) with TP8, optional W8A8 conversion, loopback-only serving, functional verification, accuracy comparison, and performance evaluation. It does not cover vision input, prefix caching, or multi-node deployment. This is an experimental development-branch deployment: it is not part of a published vLLM Ascend release, no released image is claimed to contain it, and the configuration may change.
+
+Validated development stack:
+
+| Component | Validated version |
+| --- | --- |
+| Hardware | 4 × Ascend 910C (A3, 8 dies total), single node, TP8 |
+| vLLM | commit `f990bbe30` |
+| vLLM Ascend | development branch containing this guide's scripts, not a published release |
+| CANN | 9.1.0 |
+| PyTorch / torch_npu | 2.12 / 2.12 |
+| triton-ascend | 3.6.0.post3 |
+| FLA NPU | 26.11 |
+
+!!! note
+    These are the tested build pins, not the default dependencies on main. Do not assume that a `{{ vllm_version }}` or `{{ vllm_ascend_version }}` release image includes this support.
+
+## 2 Supported Features
+
+The following features are the ones exercised by the commands in this guide. Other features are not validated for this experimental path.
+
+| Feature | Status | Configuration |
+| --- | --- | --- |
+| Text-only generation | Validated | `--language-model-only` |
+| Tensor parallelism 8 | Validated | `--tensor-parallel-size 8` |
+| Native packed MXFP4 experts to BF16 | Validated baseline | original checkpoint, without `--quantization` |
+| W8A8_DYNAMIC conversion | Validated for EXP and ALL | `tools/convert_mistral5_w8a8.py`, then `--quantization ascend` |
+| Grouped fallback | Supported by the converter, not in the accuracy table | `--exclude-blocks` or `--exclude-regex` |
+| MTP-3 speculative decoding | Validated | enabled by default in `examples/serve_mistral5.py` |
+| Decode-only ACL graph | Validated | `FULL_DECODE_ONLY` |
+| Context length | 131,072 tokens total per request | `--max-model-len 131072` |
+| Automatic prefix caching | Not used | keep `--no-enable-prefix-caching` |
+| Vision and multimodal input | Not supported in this implementation | keep `--language-model-only` |
+| Data parallelism, pipeline parallelism, PD separation, multi-node | Not validated | use the single-node TP8 configuration |
+
+See the [Supported Models](../../user_guide/support_matrix/supported_models.md) and the [Feature Guide](../../user_guide/feature_guide/index.md) for the wider support matrix and feature configuration.
+
+## 3 Prerequisites
+
+### 3.1 Model Weight
+
+| Checkpoint | Hardware | Download |
+| --- | --- | --- |
+| `NemoChonk-Nano-95B-A7B-Preview` | 4 × Ascend 910C (A3, 8 dies total), TP8 | [Hugging Face](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) \| [ModelScope](https://www.modelscope.cn/models/mistralai/NemoChonk-Nano-95B-A7B-Preview) |
+
+The original checkpoint directory must contain `params.json`, `tekken.json`, and `consolidated.safetensors.index.json`. A converted W8A8 directory contains the same files plus `quant_model_description.json`.
+
+**Path description:** Define quoted variables for the paths recorded on your machine:
+
+```bash
+export MODEL_PATH="<YOUR_MODEL_PATH>"
+export CONVERTED_MODEL_PATH="<YOUR_CONVERTED_MODEL_PATH>"
+```
+
+Replace the placeholders with absolute paths. Allow about 106 GB of additional disk space per conversion plus headroom for temporary files. The int8 checkpoint is **larger** on disk than the original packed MXFP4 checkpoint. It saves device memory relative to expanding the experts to BF16 at load time.
+
+Read the [model license](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md) before use. Retain the required notices. The temporary internal evaluation exception does not allow third-party access. Check the commercial license requirements, including the service and revenue conditions, before extending access or moving beyond evaluation.
+
+### 3.2 Hardware and Software Checks
+
+Run the following inside the environment where you will start the server:
+
+```bash
+export SOC_VERSION=910_9382
+export HCCL_OP_EXPANSION_MODE=AIV
+python - <<'PY'
+import torch
+import torch_npu
+import vllm
+import vllm_ascend
+
+print("NPU device count:", torch.npu.device_count())
+print("vLLM:", vllm.__version__)
+print("vLLM Ascend import: OK")
+PY
+```
+
+Check that eight authorized, available dies are visible to PyTorch. Inside a container, `npu-smi info` may show a subset. Confirm the allocation with the operator rather than inferring availability from a partial reading.
+
+## 4 Installation
+
+### 4.1 Source Code Installation
+
+Follow [Installation](../../getting_started/installation.md) for the base environment. Use the development checkout containing this guide for the plugin and the vLLM revision in [Section 1](#1-introduction). Use the matched dependencies for this stack rather than replacing PyTorch or CANN in a working environment.
+
+Activate the CANN 9.1.0 environment and the Python environment with torch 2.12 and torch_npu 2.12 before running any command. In the validated environment, the ATB environment script under the CANN installation was also sourced; for example:
+
+```bash
+source /usr/local/Ascend/nnal/atb/9.1.0/atb/set_env.sh
+```
+
+Adjust that path to your CANN installation. Without the ATB environment, workers may fail to load `libatb.so`. Set `SOC_VERSION=910_9382` and `HCCL_OP_EXPANSION_MODE=AIV` as shown in [Section 3.2](#32-hardware-and-software-checks).
+
+Confirm the module paths match the intended installations:
+
+```bash
+python - <<'PY'
+import vllm
+import vllm_ascend
+
+print("vLLM module:", vllm.__file__)
+print("vLLM Ascend module:", vllm_ascend.__file__)
+PY
+```
+
+Run the commands in this guide from the repository root so that `examples/serve_mistral5.py`, `benchmarks/benchmark_mistral5_serving.py`, `benchmarks/eval_mistral5_w8a8.py`, and `tools/convert_mistral5_w8a8.py` come from the same development branch.
+
+### 4.2 Convert to W8A8_DYNAMIC (Optional)
+
+The BF16 baseline loads the original checkpoint and expands its packed MXFP4 routed experts to BF16. The offline CPU converter `tools/convert_mistral5_w8a8.py` uses symmetric int8 weights with a BF16 scale per output channel by default. The MTP draft, router, GDP and indexer projections, norms, embeddings, and `lm_head` are not targeted. The runtime quantizes activations per token.
+
+Run a dry run first, then the conversion:
+
+```bash
+python tools/convert_mistral5_w8a8.py \
+  "$MODEL_PATH" "$CONVERTED_MODEL_PATH" \
+  --groups experts --dry-run
+python tools/convert_mistral5_w8a8.py \
+  "$MODEL_PATH" "$CONVERTED_MODEL_PATH" \
+  --groups experts
+```
+
+The output directory must be absent or empty, and the input and output directories must not contain each other. The converter writes `quant_model_description.json` with `model_quant_type` set to `W8A8_DYNAMIC` and a `w8a8_conversion_manifest.json` recording the selected groups, exclusions, and output statistics. The serving script selects `--quantization ascend` automatically when it finds a valid `quant_model_description.json`.
+
+Conversion profiles:
+
+| Profile | Command option | Weights quantized to W8A8 | Weights copied unchanged |
+| --- | --- | --- | --- |
+| EXP | `--groups experts` | Routed experts only | Shared experts, dense FFN, attention, router, GDP, indexer, norms, embeddings, `lm_head`, and the MTP draft |
+| ALL | `--groups all` | Experts, shared experts, dense FFN, and attention | Router, GDP, indexer, norms, embeddings, `lm_head`, and the MTP draft |
+| Grouped fallback | Add `--exclude-blocks` or `--exclude-regex` to either profile | Selected groups only | Excluded blocks or regex-matched groups are left unquantized as atomic units: expert `w1` and `w2` together, DSA QKV together, and attention `wo` separately |
+
+The measured fallback keeps the two decoder blocks with the largest reconstruction error in BF16. The block numbers are not raw checkpoint sublayer indices, and the converter reports which groups each excluded block dropped. Select a new output directory:
+
+```bash
+python tools/convert_mistral5_w8a8.py \
+  "$MODEL_PATH" "${CONVERTED_MODEL_PATH}-fallback" \
+  --groups all --exclude-blocks 38,39
+```
+
+This profile was converted, served and measured with the configuration in [Section 5](#5-online-service-deployment). It quantized 28,764 matrices (28,672 expert, 56 shared, 4 dense and 32 attention projections), left the four dense matrices of those two blocks in BF16, passed the 17 API checks and the 130,020-token retrieval, and appears in the accuracy table in [Section 7](#7-accuracy-evaluation). Evaluate any other grouped fallback with the same procedure before relying on it.
+
+## 5 Online Service Deployment
+
+### 5.1 Single-Node Online Deployment
+
+Single-node deployment runs prefill and decode on one node with TP8 across the 8 dies. The service is loopback-only and is intended for local evaluation. `examples/serve_mistral5.py` fixes `--host 127.0.0.1`, enables MTP-3, disables prefix caching, and keeps private credentials out of the command line and environment.
+
+Activate the CANN and vLLM environment first. In a new shell, define the model paths from [Section 3.1](#31-model-weight), then prepare a node-local private state directory and temporary directory:
+
+```bash
+export STATE_DIR="<NODE_LOCAL_STATE_DIR>"
+export SOC_VERSION=910_9382
+export HCCL_OP_EXPANSION_MODE=AIV
+umask 077
+install -d -m 700 "$STATE_DIR" "$STATE_DIR/tmp"
+export TMPDIR="$STATE_DIR/tmp"
+```
+
+Start the BF16 server:
+
+```bash
+python examples/serve_mistral5.py --state-dir "$STATE_DIR" \
+  start "$MODEL_PATH" \
+  --seqs 32 --blocks 4096 --long-prefill-tokens 2048 --prefill-interval 8
+```
+
+To serve the converted checkpoint, use `"$CONVERTED_MODEL_PATH"` instead of `"$MODEL_PATH"`. Wait for the canary check before sending traffic:
+
+```bash
+python examples/serve_mistral5.py --state-dir "$STATE_DIR" wait --timeout 1800
+```
+
+The expected startup output has the form:
+
+```text
+Started PID <pid>, not yet ready. Log: <NODE_LOCAL_STATE_DIR>/serve-<timestamp>.log
+Ready: <YOUR_MODEL_PATH> at http://127.0.0.1:8000/v1, PID <pid>
+```
+
+`wait` checks process ownership, health, anonymous rejection (401), a blocked alternate route (404), authenticated model identity and context length, and a chat reply of `42`. Use `status` for an inexpensive non-generating probe and `check` for a fresh generation:
+
+```bash
+python examples/serve_mistral5.py --state-dir "$STATE_DIR" status
+python examples/serve_mistral5.py --state-dir "$STATE_DIR" check
+```
+
+For a machine-readable snapshot and a drain-safe shutdown, use `metrics` and the guarded form of `stop`:
+
+```bash
+python examples/serve_mistral5.py --state-dir "$STATE_DIR" metrics
+python examples/serve_mistral5.py --state-dir "$STATE_DIR" stop --expect-pid <pid> --if-idle
+```
+
+`metrics` prints one JSON object with the running, waiting and KV gauges, the per-reason finish counters, both admission-rejection counters, preemptions, prompt and generation token totals, and the MTP draft and accepted totals. It contains no prompts, outputs, paths or credentials. `--if-idle` refuses to signal while any of the three gauges is non-zero, so stop new admissions first; `--expect-pid` refuses to act if the server was replaced. Plain `stop` remains available for a deliberate immediate shutdown.
+
+Key scheduling options:
+
+| Option | Script default | Configuration in this guide | Description |
+| --- | --- | --- | --- |
+| `--seqs` | 16 | 32 | `--max-num-seqs`; also determines decode graph capture sizes. With MTP-3, the script captures up to `--seqs` × 4 tokens. |
+| `--blocks` | 2048 | 4096 | `--num-gpu-blocks-override`; KV cache blocks. Increase only within available HBM. |
+| `--long-prefill-tokens` | 512 | 2048 | Per-request prefill chunk cap with competing requests. `0` disables the cap. A single request still uses the whole step budget. |
+| `--prefill-interval` | 1 | 8 | Admit prefills every N engine steps while other requests decode. `1` interleaves on every step, which slows concurrent long requests. |
+| `--batch-tokens` | 8192 | 8192 | `--max-num-batched-tokens`. Lower it for lower per-step latency or raise it for prefill throughput, then re-measure. |
+| `--mtp` / `--no-mtp` | enabled | enabled | Enables `{"method": "mtp", "num_speculative_tokens": 3}`. Use `--no-mtp` only for baseline or troubleshooting runs. |
+
+The script also sets `--max-model-len 131072`, `--no-enable-prefix-caching`, `--dtype bfloat16`, `--language-model-only`, `--gpu-memory-utilization 0.65`, `--override-generation-config '{"max_new_tokens":8192}'`, and `FULL_DECODE_ONLY`. The context limit is the total prompt plus generated tokens. Prefix caching is deliberately disabled; do not add `--enable-prefix-caching` to this configuration.
+
+**Supported loopback interface.** Only `GET /health`, `GET /metrics`, `GET /v1/models`, `POST /v1/chat/completions`, and `POST /v1/completions` are allowed. POST requests must include `Content-Length`, use an uncompressed body of at most 2 MiB, send a single prompt, and use `n=1`. The API key protects `/v1`, not the local probes. Use a dedicated network namespace and an authenticated TLS gateway with per-user and token limits before any shared use. Do not forward the probes to clients.
+
+**Credentials.** Keep `api.key` and the generated `auth.yaml` private (0600 in a 0700 directory). The launcher passes `--config` to the Python frontend and removes inherited key and debugging settings. Never print credentials, commit the state directory, pass `--api-key`, or export `VLLM_API_KEY`: some worker libraries log environment values. To rotate a key, drain and stop the server, replace `api.key` with a fresh owner-only token using a secret manager, then start again to regenerate `auth.yaml`. Verify authentication before resuming traffic.
+
+**Remote access.** The server must remain bound to `127.0.0.1`. If you need to reach it from another host, use an SSH local forward or an external authenticated gateway; do not change the bind address to `0.0.0.0`.
+
+### 5.2 Multi-Node Online Deployment
+
+Not covered by this experimental validation. Use the single-node TP8 configuration in [Section 5.1](#51-single-node-online-deployment).
+
+## 6 Functional Verification
+
+For a manual check, read the key inside the client and print only the final answer:
+
+```bash
+python - <<'PY'
+import os
+from pathlib import Path
+
+import requests
+
+key = (Path(os.environ["STATE_DIR"]) / "api.key").read_text().strip()
+session = requests.Session()
+session.trust_env = False
+session.headers["Authorization"] = f"Bearer {key}"
+response = session.post(
+    "http://127.0.0.1:8000/v1/chat/completions",
+    json={
+        "model": "nemochonk-nano",
+        "messages": [{"role": "user", "content": "请只回答一个数字：23加19等于几？"}],
+        "reasoning_effort": "low",
+        "include_reasoning": False,
+        "temperature": 0,
+        "n": 1,
+        "max_tokens": 256,
+    },
+    timeout=180,
+    allow_redirects=False,
+)
+response.raise_for_status()
+choice = response.json()["choices"][0]
+print(choice["finish_reason"], (choice["message"]["content"] or "").strip())
+PY
+```
+
+Expected final line:
+
+```text
+stop 42
+```
+
+`include_reasoning: false` hides intermediate reasoning, but it still counts against the generation budget. Low reasoning effort and greedy decoding are for this regression, not a universal sampling recommendation. For the full API test, including SSE, a mock tool exchange, and structured output, run the following on an idle replica. Omit `--cancel` to skip the intentional abort and recovery check.
+
+```bash
+python benchmarks/check_mistral5_api.py --api-key-file "$STATE_DIR/api.key" --guards --cancel
+```
+
+## 7 Accuracy Evaluation
+
+The repository includes `benchmarks/eval_mistral5_w8a8.py` for comparing two sequentially served checkpoints on the same inputs. It is a local comparison utility, not `lm_eval`, and the numbers below are not `lm_eval` results. It captures prompt log probabilities for a text corpus and optionally evaluates a local GSM8K test JSONL, then reports perplexity, GSM8K accuracy, top-1 agreement, and a partition KL lower bound.
+
+Snapshots contain token IDs from which text can be recovered. Use public or approved data only, keep the snapshots private (0600), and do not attach them to issues. The regression uses the first 100 rows of the WikiText-2 raw test split, one nonempty line per document (61 documents, 5,338 scored tokens), and all 1,319 GSM8K test questions. It scores only the final numeric answer with zero-shot prompting, low reasoning effort, temperature 0 and a 1,024-token budget.
+
+```bash
+export CORPUS_PATH="<YOUR_PUBLIC_CORPUS.txt>"
+export GSM8K_PATH="<YOUR_GSM8K_TEST.jsonl>"
+python benchmarks/eval_mistral5_w8a8.py capture "$STATE_DIR/bf16.json" \
+  --base-url http://127.0.0.1:8000 \
+  --api-key-file "$STATE_DIR/api.key" \
+  --text "$CORPUS_PATH" \
+  --gsm8k "$GSM8K_PATH" \
+  --top-k 20 --workers 12 --max-tokens 1024
+```
+
+Stop new admissions and wait for the running and waiting gauges to reach zero. Stop the BF16 server, start the converted checkpoint, wait for readiness, and capture it to a new path:
+
+```bash
+python examples/serve_mistral5.py --state-dir "$STATE_DIR" stop
+python examples/serve_mistral5.py --state-dir "$STATE_DIR" \
+  start "$CONVERTED_MODEL_PATH" \
+  --seqs 32 --blocks 4096 --long-prefill-tokens 2048 --prefill-interval 8
+python examples/serve_mistral5.py --state-dir "$STATE_DIR" wait --timeout 1800
+python benchmarks/eval_mistral5_w8a8.py capture "$STATE_DIR/candidate.json" \
+  --base-url http://127.0.0.1:8000 \
+  --api-key-file "$STATE_DIR/api.key" \
+  --text "$CORPUS_PATH" \
+  --gsm8k "$GSM8K_PATH" \
+  --top-k 20 --workers 12 --max-tokens 1024
+```
+
+Compare the snapshots:
+
+```bash
+python benchmarks/eval_mistral5_w8a8.py compare \
+  "$STATE_DIR/bf16.json" "$STATE_DIR/candidate.json" \
+  --max-ppl-increase 0.02 --max-gsm8k-drop-pp 1 --min-top1 0.90
+```
+
+The thresholds above are example regression gates, not a quality guarantee. Without the flags, `compare` only reports metrics. Use matching corpora, top-k and generation settings. If a gate fails, drain and stop the candidate, repeat Section 5 with `"$MODEL_PATH"`, verify `wait`, and investigate or rebuild with fewer quantized groups. A single TP8 replica is unavailable during a restart.
+
+Measured results on the validated 910C TP8 stack, all captured with the configuration in [Section 5](#5-online-service-deployment):
+
+| Checkpoint | Quantized groups | Wiki PPL | GSM8K | Top-1 agreement | Mean partition KL lower bound (nats) |
+| --- | --- | --- | --- | --- | --- |
+| Original weights, first capture | none (packed MXFP4 experts dequantized to BF16 in the loader) | 15.31695 | 1274/1319 | — | — |
+| Original weights, re-run | none | 15.28922 | 1274/1319 | 98.07% | 0.001114 |
+| W8A8 EXP | routed experts | 15.27306 | 1268/1319 | 97.88% | 0.001505 |
+| W8A8 ALL | experts, shared, dense, and attention | 15.28928 | 1276/1319 | 97.15% | 0.002390 |
+| Grouped fallback | ALL without decoder blocks 38 and 39 | 15.25343 | 1273/1319 | 97.53% | 0.002145 |
+
+Top-1 agreement and KL in the last four rows are computed against the matched original-weight re-run on the same prompt token IDs. The KL value is a partition KL lower bound using shared top-k tokens plus one merged tail bin, not full-vocabulary KL; it is reported as `mean_partition_kl_lower_bound_nats` by the script.
+
+Read the table with two limits in mind. The original weights were captured twice with the same code and data, and the two captures differ by 0.18% in perplexity and 0.0011 nats in the KL proxy, so the same-weight variation is not negligible next to the quantization gap. The GSM8K spread across the five rows, 1268 to 1276 of 1319, is inside one standard error of about 0.5 percentage points, so it does not separate the profiles; do not read a higher GSM8K score as a more accurate checkpoint. The grouped fallback shows that leaving the two worst dense blocks in BF16 lowers perplexity and raises agreement against ALL, at the cost of four matrices that are no longer quantized.
+
+## 8 Performance Evaluation
+
+Use `benchmarks/benchmark_mistral5_serving.py` with the API key file; it reads the key from disk and does not place it in argv or the environment. The script prints one JSON line per concurrency level and does not write prompts, generated text, token IDs, reasoning, or credentials.
+
+```bash
+python benchmarks/benchmark_mistral5_serving.py \
+  --api-key-file "$STATE_DIR/api.key" \
+  --workload fixed --concurrency 1 4 8 16 32 64 --rounds 6
+python benchmarks/benchmark_mistral5_serving.py \
+  --api-key-file "$STATE_DIR/api.key" \
+  --workload chat --concurrency 4 8 16 32 --rounds 5 --max-tokens 256
+python benchmarks/benchmark_mistral5_serving.py \
+  --api-key-file "$STATE_DIR/api.key" \
+  --workload needle --concurrency 1 --position middle
+python benchmarks/benchmark_mistral5_serving.py \
+  --api-key-file "$STATE_DIR/api.key" \
+  --workload mixed --concurrency 8 --max-tokens 256
+python benchmarks/benchmark_mistral5_serving.py \
+  --api-key-file "$STATE_DIR/api.key" \
+  --no-warmup --expect-rejections --concurrency 80 --max-tokens 128
+```
+
+The 13,000-repetition filler prompt has 130,020 tokens, and `--reps 13103` gives 131,050 tokens for the exact-boundary check. The needle budget is 16 tokens so a complete first-line sentence fits; a smaller budget can truncate an answer for a needle near the beginning.
+
+`fixed` checks the initial continuation, token count and stream completion, not the entire generated text. `chat` checks short bilingual arithmetic answers. Clients are closed-loop; throughput includes queuing and excludes warmup. Time to first token (TTFT) can include reasoning, while `answer_ms` measures first visible content. TPOT is the time from first token to stream end divided by the remaining token count, not by the number of SSE events. A single event can contain multiple tokens under MTP. The `mixed` report contains a `short` summary for short requests only.
+
+### 8.1 Measurement conditions
+
+Every row below comes from one loopback replica started with `--seqs 32 --blocks 4096 --long-prefill-tokens 2048 --prefill-interval 8`, MTP-3 enabled and prefix caching disabled, on the validated 910C TP8 stack. They are measurements from that run, not a performance guarantee. Two caveats apply to all of them:
+
+- **The first sweep after a cold start is not steady state.** A multi-second TTFT tail appeared at 32 clients in some first sweeps and not in others, and a hot repeat at the same concurrency stayed at or below 1.9 s. Warm the service at the concurrency you intend to admit before trusting latency.
+- **Rows are single runs on a shared machine.** One die is used by another process of about 10 GiB, and the container exposes only two dies to `npu-smi`, so memory figures are samples of those two dies, not a total.
+
+### 8.2 Short-request throughput
+
+Output tokens per second for the `fixed` 128-token workload, six measured rounds per client:
+
+| Profile | 1 | 4 | 8 | 16 | 32 | 64 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Original weights | 116 | 301 | 581 | 937 | 1539 | 1128 |
+| W8A8 EXP | 104 | 308 | 566 | 928 | 1426 | 991 |
+| W8A8 ALL | 106 | 285 | 487 | 773 | 697 | 834 |
+
+TTFT p95 in seconds for the same runs:
+
+| Profile | 1 | 4 | 8 | 16 | 32 | 64 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Original weights | 0.17 | 1.30 | 0.65 | 1.06 | 1.11 | 4.66 |
+| W8A8 EXP | 0.21 | 0.88 | 1.00 | 1.14 | 1.85 | 5.12 |
+| W8A8 ALL | 0.16 | 0.76 | 1.11 | 1.16 | 9.48 | 6.13 |
+
+Hot repeats at 32 clients reached 1,559 tok/s with the original weights at a 128-token budget, 1,519 tok/s with W8A8 EXP at 256 tokens and 1,466 tok/s with W8A8 ALL at 256 tokens. The budgets differ, so those three rows are not a like-for-like comparison; they show that the cold tail is not a steady-state property.
+
+### 8.3 Interactive answers
+
+| Profile | Clients | Completed | Output tok/s | TTFT p95 (s) | Visible answer p95 (s) |
+| --- | --- | --- | --- | --- | --- |
+| Original weights | 4 | 20/20 | 112 | 0.46 | 1.19 |
+| Original weights | 8 | 40/40 | 202 | 0.67 | 1.34 |
+| Original weights | 16 | 80/80 | 325 | 0.75 | 1.49 |
+| Original weights | 32 | 160/160 | 231 | 9.57 | 11.49 |
+| W8A8 EXP | 4 | 20/20 | 112 | 0.55 | 1.28 |
+| W8A8 EXP | 8 | 40/40 | 198 | 0.65 | 1.39 |
+| W8A8 EXP | 16 | 80/80 | 323 | 0.77 | 1.48 |
+| W8A8 EXP | 32 | 160/160 | 405 | 1.65 | 2.95 |
+| W8A8 ALL | 4 | 20/20 | 111 | 0.51 | 1.22 |
+| W8A8 ALL | 8 | 40/40 | 199 | 0.67 | 1.25 |
+| W8A8 ALL | 16 | 80/80 | 298 | 0.96 | 1.68 |
+| W8A8 ALL | 32 | 160/160 | 394 | 1.35 | 2.65 |
+
+### 8.4 Long context
+
+| Profile | Single 130,020-token request, start / middle / end (s) | 131,050-token request (s) | Two concurrent 130,020-token requests (s) | Mixed: long TTFT (s) / short visible answer p95 (s) |
+| --- | --- | --- | --- | --- |
+| Original weights | 14.39 / 14.20 / 14.19 | 14.32 | 30.13 | 15.28-15.88 / 1.56-2.16 |
+| W8A8 EXP | 14.54 / 14.30 / 14.30 | 14.43 | 30.59 | 15.79 / 2.00 |
+| W8A8 ALL | 14.57 / 14.37 / 14.36 | 14.50 | 30.62 | 15.57-16.20 / 1.58-2.31 |
+
+Every retrieval returned the correct first line. At the exact boundary, a 131,050-token prompt with a forced 22-token continuation reached a total of 131,072 tokens on all three profiles, and the forced output matched the natural answer token for token up to its end-of-sequence. Only the 131,072 total is validated; the 1,048,576 figure in the model configuration is a limit, not a tested capacity.
+
+### 8.5 Deliberate overload
+
+| Profile | Completed | Refusals by kind | Engine rejection counter |
+| --- | --- | --- | --- |
+| Original weights | 64/80 | 13 pre-token SSE 503, 3 HTTP 503 | 16 |
+| W8A8 EXP | 64/80 | 16 pre-token SSE 503 | 16 |
+| W8A8 ALL | 64/80 | 16 pre-token SSE 503 | 16 |
+
+The refusals are the queue limit doing its job, not a crash: every accepted request completed, the engine rejection counter matches the refusals, and the replica stayed healthy afterwards. The corresponding `QueueOverflow` tracebacks in the server log are expected.
+
+### 8.6 Closed-loop soak
+
+Each phase drains before the next one starts, and the phase counters are checked for aborts, errors, preemptions and refusals.
+
+**Original weights, short soak**
+
+| Phase | Completed | Seconds | Requests/s | Output tok/s | Visible answer p95 (s) | Drained | Bad counters |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| chat x8 | 800 | 122.4 | 6.54 | 184 | 1.50 | yes | 0 |
+| chat x16 | 480 | 45.9 | 10.45 | 295 | 1.83 | yes | 0 |
+| fixed x16 | 320 | 95.6 | 3.35 | 857 | 0.77 | yes | 0 |
+| fixed x32 | 640 | 119.5 | 5.36 | 1371 | 0.84 | yes | 0 |
+
+**W8A8 EXP, short soak**
+
+| Phase | Completed | Seconds | Requests/s | Output tok/s | Visible answer p95 (s) | Drained | Bad counters |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| chat x8 | 800 | 135.2 | 5.92 | 168 | 1.67 | yes | 0 |
+| chat x16 | 480 | 46.9 | 10.24 | 289 | 1.79 | yes | 0 |
+| fixed x16 | 320 | 101.2 | 3.16 | 810 | 0.75 | yes | 0 |
+| fixed x32 | 640 | 118.7 | 5.39 | 1380 | 0.83 | yes | 0 |
+
+**W8A8 EXP, long endurance**
+
+| Phase | Completed | Seconds | Requests/s | Output tok/s | Visible answer p95 (s) | Drained | Bad counters |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| chat x8 | 3200 | 545.9 | 5.86 | 165 | 1.69 | yes | 0 |
+| fixed x16 | 960 | 320.4 | 3.00 | 767 | 0.79 | yes | 0 |
+| fixed x32 | 1280 | 239.3 | 5.35 | 1369 | 0.80 | yes | 0 |
+
+After the endurance the replica reported 6,141 stop and 4,804 length finishes, zero aborts, zero errors, zero preemptions and 16 admission refusals, all of them from the deliberate overload run, with 1,190,901 generated tokens. These runs are tens of minutes, not a 24-hour stability claim.
+
+### 8.7 Memory
+
+| Profile | Weight memory per die | HBM after startup (MB) | HBM after the capacity sweep (MB) |
+| --- | --- | --- | --- |
+| Original weights | 23.79 GiB | 46,507-46,766 | 49,538-49,785 |
+| W8A8 EXP | 13.36 GiB | 35,828-36,071 | 38,852-39,163 |
+| W8A8 ALL | 13.21 GiB | 35,677-35,943 | 38,786-38,945 |
+
+The 4096-block override plans 516,222 tokens of KV cache, about 3.94 times 131,072. That is a planning figure, not a concurrency guarantee: fragmentation, queueing and long requests all reduce what is usable.
+
+## 9 Performance Tuning and Recommended Configuration
+
+The following values are the ones measured in [Section 8](#8-performance-evaluation), not globally optimal ones. Re-measure before changing any of them, and change one at a time:
+
+| Option | Recommended | Reason |
+| --- | --- | --- |
+| `--seqs` | 32 | Allows more concurrent requests while keeping MTP-3 decode capture sizes within the graph budget. Use 64 only after checking HBM headroom. |
+| `--blocks` | 4096 | Provides more KV cache blocks for long context and concurrency than the 2048 used for the earlier baseline. |
+| `--long-prefill-tokens` | 2048 | Caps a competing long prefill without starving it. The earlier 512 cap made two concurrent 130K requests take 74-77 s instead of 28-31 s. |
+| `--prefill-interval` | 8 | Reserves steps for decoding while long prefills run. Combined with the 2048 cap it keeps short answers visible in about 2 s during a 130K prefill. |
+| `--batch-tokens` | 8192 | Script default. Lower it for lower per-step latency or raise it for prefill throughput, then re-measure. |
+| `--no-mtp` | not recommended for serving | Keeps MTP-3 enabled by default; use `--no-mtp` only for baseline comparisons or troubleshooting. |
+
+**Checkpoint choice.** The three checkpoints were measured with the configuration above:
+
+| Checkpoint | Weight memory per die | First-sweep 32-client tok/s | Top-1 agreement | KL lower bound (nats) | GSM8K |
+| --- | --- | --- | --- | --- | --- |
+| Original weights | 23.79 GiB | 1539 | — | — | 1274/1319 |
+| W8A8 EXP | 13.36 GiB | 1426 | 97.88% | 0.001505 | 1268/1319 |
+| W8A8 ALL | 13.21 GiB | 697 | 97.15% | 0.002390 | 1276/1319 |
+
+Serve W8A8 EXP by default: it quantizes the fewest matrices, matches the original weights in throughput, and leaves about 10 GiB more HBM per die. Keep the original weights as the immediate rollback target. W8A8 ALL quantizes 96 more matrices than EXP for about 0.15 GiB less weight memory and roughly twice the KL gap, so it is not the default. The W8A8 ALL throughput row is the cold-tail case; its hot repeat at 32 clients reached 1,466 tok/s.
+
+Keep prefix caching disabled and keep the server on loopback. Use the same benchmark command, prompt mix and concurrency levels so that results remain comparable. The first sweep after a cold start is not a steady-state measurement: warm the service at the concurrency you intend to admit before trusting latency.
+
+## 10 FAQ
+
+For general environment, installation, and parameter questions, refer to the [Public FAQs](../../faqs.md). This section covers only issues specific to this deployment.
+
+- **401 without a token:** expected. Use the helper or read `api.key` in a client process; do not print the token or put it in a shell command.
+- **"Expected a W8A8_DYNAMIC checkpoint":** the description has an incompatible `model_quant_type`. Confirm the correct conversion output and manifest. The original BF16 path has no quantization description.
+- **Worker fails to load `libatb.so`:** source the ATB environment script for your CANN 9.1.0 installation as described in [Section 4.1](#41-source-code-installation).
+- **KV cache allocation fails:** check die availability and free memory with the operator. Reduce `--blocks` or `--seqs` and revalidate the target context length before admitting requests.
+- **Service is not reachable from another host:** intentional. Use an SSH local forward or an external authenticated gateway; do not change the bind address.
+
+## 11 Declaration
+
+This document describes an experimental development-branch deployment. It is not a production support commitment, no released image is claimed to include these changes, and the supported configuration, scripts, and interfaces may change. The service is intended for loopback-only evaluation and must not be exposed publicly or used without an external gateway and an appropriate model license.

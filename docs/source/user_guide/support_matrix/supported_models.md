@@ -18,6 +18,8 @@
 
 ### Generative Models
 
+For experimental text generation on A3 with TP8, see [Mistral 5 Nano (NemoChonk)](../../tutorials/models/Mistral5.md). This development branch configuration is not a production support commitment.
+
 #### Core Supported Models
 
 === "950PR&950DT Products"
