@@ -71,10 +71,15 @@ def test_score_text_uses_actual_token_and_rejects_bad_rows():
     result = ev.score_text(good, _args(), "hello")
     assert result["scores"] == [{"2": -0.5, "3": -1.0}, {"3": -0.25, "4": -2.0}]
     assert good.calls[0][2]["allow_redirects"] is False
+    # A token outside the top two is returned as an extra candidate.
+    rare = _session(_completion([1, 9], _row({"2": -0.6, "3": -1.0, "9": -5.0})))
+    doc = ev.score_text(rare, _args(), "tail")
+    assert ev.summary(_snapshot(docs=[doc]))["mean_nll"] == 5.0
 
     bad_cases = (
         ([1, 2], [None, _row({"3": -0.5, "4": -1.0})]),
         ([1, 2], [None, _row({"2": -0.5})]),
+        ([1, 2], [None, _row({"2": -0.5, "3": -0.1})]),
         ([1, 2], [None, _row({"2": float("nan"), "3": -1.0})]),
         ([1, 2], [None, {"2": -0.5, "3": -1.0}]),
         ([1, 2, 3], [None, _row({"2": -0.5, "3": -1.0})]),
