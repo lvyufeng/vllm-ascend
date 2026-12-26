@@ -1,0 +1,278 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Manage one loopback-only Nano text server in a private Linux directory.
+
+Activate the vLLM/CANN environment first. Example:
+    python examples/serve_mistral5.py --state-dir ~/nano start /models/nano
+    python examples/serve_mistral5.py --state-dir ~/nano check
+    python examples/serve_mistral5.py --state-dir ~/nano stop
+
+The API key protects /v1, not all vLLM routes. Never expose this port directly.
+For supervised deployments use the same vLLM arguments with a process manager.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import secrets
+import shutil
+import socket
+import stat
+import subprocess
+import time
+from pathlib import Path
+
+import psutil
+import requests
+
+HOST = "127.0.0.1"
+MODEL = "nemochonk-nano"
+CONTEXT = 131072
+DRAIN_SECONDS = 90
+
+
+def serve_args(args) -> list[str]:
+    if not 1 <= args.port <= 65535:
+        raise ValueError("Expected a nonzero TCP port in the range 1..65535")
+    model = args.model.resolve(strict=True)
+    for name in ("params.json", "tekken.json", "consolidated.safetensors.index.json"):
+        if not (model / name).is_file():
+            raise ValueError(f"Missing {name} in {model}")
+    desc = model / "quant_model_description.json"
+    quant = []
+    if desc.is_file():
+        if json.loads(desc.read_text()).get("model_quant_type") != "W8A8_DYNAMIC":
+            raise ValueError("Expected a W8A8_DYNAMIC checkpoint")
+        quant = ["--quantization", "ascend"]
+    speculative = ["--speculative-config", '{"method":"mtp","num_speculative_tokens":3}'] if args.mtp else []
+    max_tokens = args.seqs * (4 if args.mtp else 1)
+    graph = {
+        "cudagraph_mode": "FULL_DECODE_ONLY",
+        "cudagraph_capture_sizes": [1 << i for i in range(max_tokens.bit_length())],
+    }
+    executable = shutil.which("vllm")
+    if not executable:
+        raise ValueError("Activate the environment containing vllm first")
+    # fmt: off
+    return [
+        executable, "serve", str(model), "--served-model-name", MODEL,
+        "--host", HOST, "--port", str(args.port),
+        "--tokenizer-mode", "mistral", "--config-format", "mistral", "--load-format", "mistral",
+        "--reasoning-parser", "mistral", "--tool-call-parser", "mistral", "--enable-auto-tool-choice",
+        "--language-model-only", "--dtype", "bfloat16", *quant,
+        "--tensor-parallel-size", "8", "--max-model-len", str(CONTEXT),
+        "--max-num-seqs", str(args.seqs), "--max-num-batched-tokens", str(args.batch_tokens),
+        "--max-num-queued-reqs", str(args.seqs * 2), "--max-num-queued-tokens", str(CONTEXT + 16384),
+        "--override-generation-config", '{"max_new_tokens":8192}',
+        "--no-enable-prefix-caching", "--gpu-memory-utilization", "0.65",
+        "--num-gpu-blocks-override", str(args.blocks), *speculative,
+        "--compilation-config", json.dumps(graph, separators=(",", ":")),
+        "--shutdown-timeout", str(DRAIN_SECONDS), "--enable-request-id-headers",
+        "--disable-log-requests", "--disable-log-outputs", "--disable-fastapi-docs",
+        "--disable-access-log-for-endpoints", "/health,/metrics",
+    ]
+    # fmt: on
+
+
+def owned_process(record: dict) -> psutil.Process | None:
+    """Never signal a process using a PID alone, even after a crash or reboot."""
+    try:
+        proc = psutil.Process(record["pid"])
+        if proc.status() == psutil.STATUS_ZOMBIE:
+            return None
+        cmd, expected = proc.cmdline(), record["argv"]
+        if (
+            proc.create_time() != record["created"]
+            or proc.uids().real != os.getuid()
+            or os.getsid(proc.pid) != proc.pid
+            or cmd[-len(expected) :] != expected
+            or expected[1] != "serve"
+            or Path(expected[0]).name != "vllm"
+        ):
+            raise RuntimeError("Server identity mismatch; refusing to manage this PID")
+        return proc
+    except (psutil.NoSuchProcess, ProcessLookupError):
+        return None
+
+
+def read_key(key: Path) -> str:
+    info = key.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("Expected an owner-only regular API key file (mode 0600)")
+    token = key.read_text().strip()
+    if not token or not token.isascii() or not token.isprintable() or " " in token:
+        raise ValueError("Invalid bearer token in API key file")
+    return token
+
+
+def start(args, state: Path, key: Path) -> dict:
+    command = serve_args(args)
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((HOST, args.port))
+    if key.is_symlink():
+        raise ValueError("Refusing a symlink as an API key")
+    if not key.exists():
+        with key.open("x") as handle:
+            handle.write(secrets.token_urlsafe(32) + "\n")
+    env = dict(os.environ, VLLM_API_KEY=read_key(key))
+    # Do not inherit debugging routes or response-body logging from a dev shell.
+    for name in ("VLLM_DEBUG_LOG_API_SERVER_RESPONSE", "VLLM_SERVER_DEV_MODE"):
+        env.pop(name, None)
+    log_path = state.parent / f"serve-{time.time_ns()}.log"
+    with log_path.open("xb") as log:
+        child = subprocess.Popen(
+            command,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    try:
+        record = {
+            "pid": child.pid,
+            "created": psutil.Process(child.pid).create_time(),
+            "argv": command,
+            "port": args.port,
+            "log": str(log_path),
+        }
+        temp = state.with_suffix(".new")
+        temp.write_text(json.dumps(record, indent=2))
+        temp.replace(state)
+    except BaseException:
+        child.terminate()
+        raise
+    print(f"Started PID {child.pid}, not yet ready. Log: {log_path}", flush=True)
+    return record
+
+
+def expect_ok(response: requests.Response) -> None:
+    if response.status_code != 200:
+        raise requests.HTTPError(f"Unexpected HTTP {response.status_code} at {response.url}", response=response)
+
+
+def check(record: dict, key: Path, generate: bool) -> None:
+    base = f"http://{HOST}:{record['port']}"
+    with requests.Session() as client:
+        client.trust_env = False
+        expect_ok(client.get(f"{base}/health", timeout=10, allow_redirects=False))
+        models = f"{base}/v1/models"
+        if client.get(models, timeout=10, allow_redirects=False).status_code != 401:
+            raise RuntimeError("The API did not reject an unauthenticated request")
+        client.headers["Authorization"] = f"Bearer {read_key(key)}"
+        response = client.get(models, timeout=10, allow_redirects=False)
+        expect_ok(response)
+        model = response.json()["data"][0]
+        if (model["id"], model["root"], model["max_model_len"]) != (MODEL, record["argv"][2], CONTEXT):
+            raise RuntimeError("Unexpected served model or context length")
+        if generate:
+            response = client.post(
+                f"{base}/v1/chat/completions",
+                json={
+                    "model": MODEL,
+                    "messages": [{"role": "user", "content": "请只回答一个数字：23加19等于几？"}],
+                    "reasoning_effort": "low",
+                    "include_reasoning": False,
+                    "temperature": 0,
+                    "max_tokens": 256,
+                },
+                timeout=90,
+                allow_redirects=False,
+            )
+            expect_ok(response)
+            choice = response.json()["choices"][0]
+            message = choice["message"]
+            if (
+                choice["finish_reason"] != "stop"
+                or (message["content"] or "").strip() != "42"
+                or message.get("reasoning")
+            ):
+                raise RuntimeError("Chat canary failed; do not send traffic")
+    print(f"{'Ready' if generate else 'Healthy'}: {model['root']} at {base}/v1, PID {record['pid']}")
+
+
+def stop(proc: psutil.Process) -> None:
+    # Signal only the parent: vLLM must be able to drain its workers. Check
+    # the original descendants even if their parent exits before they do.
+    workers = []
+    for child in proc.children(recursive=True):
+        try:
+            if child.name().startswith("VLLM::"):
+                workers.append(child)
+        except psutil.NoSuchProcess:
+            continue
+    proc.terminate()
+    _, remaining = psutil.wait_procs([proc, *workers], timeout=DRAIN_SECONDS + 60)
+    live = []
+    for child in remaining:
+        try:
+            if child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
+                live.append(child.pid)
+        except psutil.NoSuchProcess:
+            continue
+    if live:
+        raise TimeoutError(f"Shutdown incomplete; inspect PIDs {live} before restarting")
+    print(f"Stopped PID {proc.pid}; checked {len(workers)} engine/worker processes")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state-dir", type=Path, required=True)
+    actions = parser.add_subparsers(dest="action", required=True)
+    launch = actions.add_parser("start")
+    launch.add_argument("model", type=Path)
+    launch.add_argument("--port", type=int, default=8000)
+    launch.add_argument("--seqs", type=int, choices=(16, 32, 64), default=16)
+    launch.add_argument("--blocks", type=int, choices=(2048, 4096), default=2048)
+    launch.add_argument("--batch-tokens", type=int, choices=(2048, 4096, 8192), default=8192)
+    launch.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=True)
+    for name in ("status", "check", "stop"):
+        actions.add_parser(name)
+    actions.add_parser("wait").add_argument("--timeout", type=int, default=1200)
+    args = parser.parse_args()
+    os.umask(0o077)
+    root = args.state_dir.resolve()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
+        parser.error("Use a dedicated, owner-only state directory (mode 0700)")
+    state, key = root / "server.json", root / "api.key"
+    with (root / "control.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        record = json.loads(state.read_text()) if state.is_file() else {}
+        proc = owned_process(record) if record else None
+        if args.action == "start":
+            if proc:
+                parser.error(f"Already running: PID {proc.pid}")
+            start(args, state, key)
+            return
+        if not proc:
+            parser.error("Not running")
+        if args.action == "stop":
+            stop(proc)
+            return
+    if args.action == "wait":
+        deadline = time.monotonic() + args.timeout
+        while True:
+            if not owned_process(record):
+                raise RuntimeError(f"Exited before startup; inspect {record['log']}")
+            try:
+                check(record, key, generate=True)
+                return
+            except (requests.ConnectionError, requests.Timeout, requests.HTTPError) as error:
+                if isinstance(error, requests.HTTPError) and error.response.status_code != 503:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Not ready; inspect {record['log']}") from error
+                try:
+                    proc.wait(timeout=min(5, remaining))
+                except psutil.TimeoutExpired:
+                    continue
+    check(record, key, generate=args.action == "check")
+
+
+if __name__ == "__main__":
+    main()
