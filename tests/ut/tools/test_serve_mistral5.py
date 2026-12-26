@@ -28,7 +28,14 @@ class TestNanoService(unittest.TestCase):
             desc = root / "quant_model_description.json"
             desc.write_text(json.dumps({"model_quant_type": "W8A8_DYNAMIC"}))
             args = SimpleNamespace(
-                model=root, port=8000, seqs=32, blocks=4096, batch_tokens=8192, long_prefill_tokens=512, mtp=True
+                model=root,
+                port=8000,
+                seqs=32,
+                blocks=4096,
+                batch_tokens=8192,
+                long_prefill_tokens=512,
+                prefill_interval=8,
+                mtp=True,
             )
             key, state = root / "api.key", root / "server.json"
             with (
@@ -55,6 +62,7 @@ class TestNanoService(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--host") + 1], "127.0.0.1")
             self.assertEqual(cmd[cmd.index("--quantization") + 1], "ascend")
             self.assertEqual(cmd[cmd.index("--max-num-queued-reqs") + 1], "64")
+            self.assertEqual(cmd[cmd.index("--prefill-schedule-interval") + 1], "8")
             self.assertEqual(json.loads(cmd[cmd.index("--speculative-config") + 1])["num_speculative_tokens"], 3)
 
     def test_unsafe_key_is_not_read(self):

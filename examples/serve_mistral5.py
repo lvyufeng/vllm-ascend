@@ -68,6 +68,7 @@ def serve_args(args) -> list[str]:
         "--tensor-parallel-size", "8", "--max-model-len", str(CONTEXT),
         "--max-num-seqs", str(args.seqs), "--max-num-batched-tokens", str(args.batch_tokens),
         "--long-prefill-token-threshold", str(args.long_prefill_tokens),
+        "--prefill-schedule-interval", str(args.prefill_interval),
         "--max-num-queued-reqs", str(args.seqs * 2), "--max-num-queued-tokens", str(CONTEXT + 16384),
         "--override-generation-config", '{"max_new_tokens":8192}',
         "--no-enable-prefix-caching", "--gpu-memory-utilization", "0.65",
@@ -261,6 +262,13 @@ def main() -> None:
         choices=(0, 512, 1024, 2048),
         default=512,
         help="Per-request prefill chunk cap when other requests are present (0 disables it)",
+    )
+    launch.add_argument(
+        "--prefill-interval",
+        type=int,
+        choices=(1, 4, 8, 16),
+        default=1,
+        help="Admit prefills every N engine steps while decoding (1 allows interleaving on every step)",
     )
     launch.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=True)
     for name in ("status", "check", "stop"):
