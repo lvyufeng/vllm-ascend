@@ -21,11 +21,19 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
         if quant and quant.get("quant_method") != "mistral5":
             raise ValueError("Nano requires the original Mistral 5 MXFP4 checkpoint")
 
-        if config.index_topk != 2048 or model_config.max_model_len > config.index_topk:
-            raise ValueError("Nano dense MQA requires --max-model-len 2048 or less (prompt plus output)")
-        # Ascend infers SFA from the presence of index_topk. Dense MQA has no
-        # indexer cache, so it must also bypass upstream hybrid indexer packing.
+        if config.index_topk != 2048:
+            raise ValueError("Nano DSA requires index_topk=2048")
+        if model_config.max_model_len > config.max_position_embeddings:
+            raise ValueError("Nano requires --max-model-len <= max_position_embeddings")
+        # The Ascend DSA path stores the indexer key in the MQA cache rows and
+        # runs the BF16 indexer/sparse-attention kernels directly.  Keep the
+        # upstream SFA/indexer cache machinery out of the hybrid cache plan.
+        config.ascend_index_topk = config.index_topk
         del config.index_topk
+        # Checkpoint trains with FP8 indexer/KV; Ascend's first path is BF16.
+        config.dsa_fp8_indexer = False
+        config.dsa_fp8_kv_cache = False
+        config.index_kv_dtype = None
 
         # The model loader consumes the packed weights itself. Do this before
         # vLLM resolves the checkpoint's mixed mistral5 quantization.

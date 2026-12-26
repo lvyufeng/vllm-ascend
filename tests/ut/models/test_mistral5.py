@@ -52,7 +52,7 @@ class TestMistral5Nano(unittest.TestCase):
         original_experts = model.moe.FusedMoEFactory
 
         def fail_after_construction_starts(instance, *, vllm_config, prefix):
-            self.assertIs(model.mistral5.MistralSparseMQAAttention, model.NanoMQA)
+            self.assertIs(model.mistral5.MistralSparseMQAAttention, model.NanoSparseMQA)
             self.assertIs(model.moe.FusedMoEFactory, model.NanoExperts)
             self.assertEqual(vllm_config.model_config.hf_text_config.index_topk, 0)
             raise RuntimeError("failed to allocate layer")
@@ -66,10 +66,15 @@ class TestMistral5Nano(unittest.TestCase):
         self.assertIs(model.moe.FusedMoEFactory, original_experts)
         self.assertFalse(hasattr(config, "index_topk"))
 
-    def test_dense_mqa_stops_at_indexer_budget(self):
+    def test_dsa_config_keeps_indexer_topk_for_128k(self):
         quant = {"quant_method": "mistral5", "mxfp8_linears": True}
         text = SimpleNamespace(
-            hidden_size=3072, moe_latent_size=768, linear_num_householder=3, index_topk=2048, quantization_config=quant
+            hidden_size=3072,
+            moe_latent_size=768,
+            linear_num_householder=3,
+            index_topk=2048,
+            max_position_embeddings=131072,
+            quantization_config=quant,
         )
         model = SimpleNamespace(
             hf_text_config=text,
@@ -80,16 +85,53 @@ class TestMistral5Nano(unittest.TestCase):
             multimodal_config=SimpleNamespace(language_model_only=True),
             quantization=None,
             quantization_config=None,
-            max_model_len=2049,
+            max_model_len=131072,
         )
-        with self.assertRaisesRegex(ValueError, "max-model-len"):
-            Mistral5NanoConfig.verify_and_update_model_config(model)
-        model.max_model_len = 2048
         Mistral5NanoConfig.verify_and_update_model_config(model)
+        self.assertEqual(text.ascend_index_topk, 2048)
         self.assertFalse(hasattr(text, "index_topk"))
+        self.assertFalse(text.dsa_fp8_indexer)
+        self.assertFalse(text.dsa_fp8_kv_cache)
+        self.assertIsNone(text.index_kv_dtype)
         self.assertIsNone(model.model_arch_config.quantization_config)
         self.assertFalse(hasattr(model.hf_config, "quantization_config"))
         self.assertFalse(hasattr(text, "quantization_config"))
+
+        text.index_topk = 2048
+        text.max_position_embeddings = 131072
+        model.max_model_len = 131073
+        with self.assertRaisesRegex(ValueError, "max-model-len"):
+            Mistral5NanoConfig.verify_and_update_model_config(model)
+
+    def test_sparse_mqa_cache_spec_layout(self):
+        sparse = self._import_nano("sparse_mqa")
+        spec = sparse.AscendMistral5SparseMQACacheSpec(
+            block_size=128,
+            num_kv_heads=1,
+            head_size=256,
+            head_size_v=256,
+            dtype=torch.bfloat16,
+        )
+        self.assertEqual(spec.page_size_bytes, 128 * 1 * (256 + 256 + 128) * 2)
+        shapes, dtypes = spec.get_packed_cache_layout(128)
+        self.assertEqual(shapes, ((128, 1, 640),))
+        self.assertEqual(dtypes, (torch.bfloat16,))
+        self.assertEqual(sparse.AscendMistral5SparseMQABackend.get_kv_cache_shape(5, 128, 1, 256), (5, 128, 1, 640))
+
+    def test_sparse_mqa_impl_slices_metadata(self):
+        sparse = self._import_nano("sparse_mqa")
+        impl_cls = sparse.AscendMistral5SparseMQABackendImpl
+        metadata = SimpleNamespace(
+            query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32),
+            seq_lens=torch.tensor([4, 7], dtype=torch.int32),
+            block_tables=torch.arange(8, dtype=torch.int32).view(2, 4),
+            slot_mapping=torch.arange(5, dtype=torch.int32),
+        )
+        block_table, seq_lens, actual_query, slot_mapping = impl_cls._unpack_metadata(metadata, 5)
+        self.assertEqual(block_table.tolist(), [[0, 1, 2, 3], [4, 5, 6, 7]])
+        self.assertEqual(seq_lens.tolist(), [4, 7])
+        self.assertEqual(actual_query.tolist(), [2, 5])
+        self.assertEqual(slot_mapping.tolist(), [0, 1, 2, 3, 4])
 
     def test_nano_decode_graph_is_opt_in(self):
         config = SimpleNamespace(

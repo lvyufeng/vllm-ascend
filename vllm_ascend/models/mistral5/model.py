@@ -11,9 +11,10 @@ from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers  # type
 from vllm.models.mistral.mistral5.nvidia import model as mistral5  # type: ignore[import-not-found]
 from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-found]
 
-from .attention import NanoGDP, NanoMQA
+from .attention import NanoGDP
 from .moe import NanoExperts, NanoFFN, fuse_moe_allreduce
 from .ops import copy_expert_shard, dequantize_expert_shard
+from .sparse_mqa import NanoSparseMQA
 from .wide_residual import install as install_wide_residual
 
 _MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
@@ -26,14 +27,16 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
 
         config = vllm_config.model_config.hf_text_config
         # Upstream hard-codes the layer constructors. Scope substitutions to
-        # construction until vLLM exposes factories. Dense MQA needs no indexer,
-        # so give the trunk a zero-width scratch buffer without enabling SFA.
+        # construction until vLLM exposes factories. The full-attention blocks
+        # are re-identified as DSA layers by ``index_topk_pattern``; the
+        # Ascend sparse-MQA layer keeps its indexer key in the MQA cache rows,
+        # so the upstream shared top-k scratch buffer can stay zero-width.
         with (
             patch.object(config, "index_topk", 0, create=True),
             patch.multiple(
                 mistral5,
                 MistralGDPAttention=NanoGDP,
-                MistralSparseMQAAttention=NanoMQA,
+                MistralSparseMQAAttention=NanoSparseMQA,
                 ClampedReLU2FeedForward=NanoFFN,
             ),
             patch.multiple(moe, FusedMoEFactory=NanoExperts, ClampedReLU2FeedForward=NanoFFN),
@@ -79,7 +82,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                     cache_mtp_weight(raw_name, tensor)
                     continue
                 name = mistral5.map_mistral5_weight_name(raw_name, blocks)
-                if name is None or ".indexer." in name or name.endswith((".qscale_weight", ".qscale_act")):
+                if name is None or name.endswith((".qscale_weight", ".qscale_act")):
                     continue
                 if ".experts." not in name:
                     if name in seen:
