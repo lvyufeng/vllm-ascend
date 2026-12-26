@@ -152,6 +152,17 @@ def _gdp_gates_kernel(
 
 def causal_conv(x, history, weight):
     """Filter real tokens before expanding the Householder steps."""
+    if x.device.type == "npu" and weight.dtype == x.dtype:
+        # A depthwise conv1d reads the same window without materialising the
+        # [tokens, channels, width] fp32 unfold tensor.  The old unfold/cast
+        # path was 26 ms per GDP layer at 8K prefill tokens.
+        inputs = torch.cat((history.t(), x))
+        conv_in = inputs.t().unsqueeze(0).contiguous()
+        output = F.conv1d(
+            conv_in, weight.unsqueeze(1), bias=None, groups=weight.size(0)
+        )
+        output = F.silu(output.squeeze(0).t())
+        return output, inputs[1 - weight.size(1) :].t()
     inputs = torch.cat((history.T, x))
     width = weight.size(1)
     windows = inputs.unfold(0, width, 1)
@@ -877,10 +888,13 @@ def route_tokens(x, ids, num_experts):
         return _route_multi_token(x, ids, num_experts, top_k)
     # Upstream marks padding with -1 and zero routing weights. Give those
     # rows a valid group so that the scatter and inverse permutation stay total.
-    ids = ids.flatten().long().clamp_min(0)
-    order = ids.argsort()
+    ids = ids.flatten().clamp_min(0)
+    # int32/int64 argsort falls back to AI CPU on Ascend.  Expert ids are small
+    # integers, so a float32 key is exact and keeps the sort on AI Core.
+    order = ids.float().argsort() if ids.device.type == "npu" else ids.long().argsort()
+    ids_long = ids.long()
     counts = torch.zeros(num_experts, device=x.device, dtype=torch.int32)
-    counts.scatter_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
+    counts.scatter_add_(0, ids_long, torch.ones_like(ids_long, dtype=torch.int32))
     return x.index_select(0, order // top_k), order, counts.cumsum(0, dtype=torch.int64)
 
 
@@ -1161,7 +1175,6 @@ def combine_tokens(output, order, scores):
         and output.is_contiguous()
         and scores.is_contiguous()
         and order.is_contiguous()
-        and scores.size(0) <= _ROUTE_MULTI_MAX_TOKENS
         and output.size(1) <= 1024
         and output.size(0) == scores.size(0) * scores.size(1)
     ):
