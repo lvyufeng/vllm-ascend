@@ -271,9 +271,10 @@ def test_convert_checkpoint_all_groups(tmp_path):
     }
     for key in expected_quant_keys:
         assert description.get(key) == "W8A8_DYNAMIC", key
+    assert description["model.embed_tokens.weight"] == "FLOAT"
     assert not any(key.startswith("mtp_") for key in description)
-    assert not any("attention.wq" in key and f"layers.{pattern.sublayer_blocks[gdp]}." in key
-                   for key in description)
+    gdp_key = f"model.layers.{pattern.sublayer_blocks[gdp]}.self_attn.wq.weight"
+    assert description[gdp_key] == "FLOAT"
 
     # Quantization error of the expert should be bounded by half its row scale.
     expert_scale = output[f"layers.{moe}.experts.0.w1.weight_scale"]
@@ -286,6 +287,7 @@ def test_convert_checkpoint_experts_only_and_dry_run(tmp_path):
     input_dir = tmp_path / "input"
     output_dir = tmp_path / "output"
     meta = _write_checkpoint(input_dir)
+    pattern = meta["pattern"]
     dsa = meta["dsa"]
     moe = meta["moe"]
 
@@ -306,7 +308,15 @@ def test_convert_checkpoint_experts_only_and_dry_run(tmp_path):
     assert f"layers.{dsa}.attention.wq.weight_scale" not in output
     description = json.loads((output_dir / "quant_model_description.json").read_text())
     assert description["model_quant_type"] == "W8A8_DYNAMIC"
-    assert not any("self_attn" in key for key in description)
+    attention_block = pattern.sublayer_blocks[dsa]
+    assert (
+        description[f"model.layers.{attention_block}.self_attn.wq.weight"]
+        == "FLOAT"
+    )
+    assert not any(
+        value == "W8A8_DYNAMIC" and "self_attn" in key
+        for key, value in description.items()
+    )
 
     # Non-empty output directory is protected unless --overwrite is given.
     with pytest.raises(conv.ConversionError, match="not empty"):

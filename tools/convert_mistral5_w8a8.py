@@ -654,6 +654,12 @@ def convert_checkpoint(
                 tensor = handle.get_tensor(key)
                 writer.add(key, tensor)
                 copied_count += 1
+                if key.endswith(".weight"):
+                    runtime_name = map_mistral5_weight_name(
+                        key, pattern.sublayer_blocks
+                    )
+                    if runtime_name is not None and runtime_name.endswith(".weight"):
+                        description[runtime_name] = "FLOAT"
                 if verbose and copied_count % 1000 == 0:
                     print(
                         f"[convert] copied={copied_count} quantized={quantized_count} "
