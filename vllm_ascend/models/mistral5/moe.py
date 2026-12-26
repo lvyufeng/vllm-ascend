@@ -6,6 +6,7 @@ from vllm.distributed import get_tensor_model_parallel_world_size, tensor_model_
 from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward  # type: ignore[import-not-found]
 from vllm.models.mistral.mistral5.nvidia.sp_residual import local_router_logits  # type: ignore[import-not-found]
 
+from .config import quant_prefix_for_description
 from .ops import clamped_relu2_dense, combine_tokens, route_tokens, routed_clamped_relu2
 
 
@@ -21,6 +22,7 @@ def _is_w8a8_experts(quant_config, prefix: str | None) -> bool:
     description = getattr(quant_config, "quant_description", None)
     if not isinstance(description, dict) or not prefix:
         return False
+    prefix = quant_prefix_for_description(prefix)
     key = f"{prefix}.0.w1.weight"
     quant_type = description.get(key)
     if quant_type is None:

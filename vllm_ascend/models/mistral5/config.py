@@ -101,3 +101,10 @@ def register_mistral5_config():
     from .mtp import Mistral5MTPConfig
 
     register_model_config("Mistral5MTP", Mistral5MTPConfig)
+
+
+def quant_prefix_for_description(prefix: str) -> str:
+    """Map a vLLM module prefix to the checkpoint quant-description namespace."""
+    if prefix.startswith("language_model."):
+        return prefix.removeprefix("language_model.")
+    return prefix

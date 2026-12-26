@@ -84,6 +84,8 @@ def test_attention_quant_config_requires_quantized_shards():
     assert nano_sparse._layer_quant_config(config, other, ("wq", "wk", "wv")) is None
     missing = "model.layers.4.self_attn"
     assert nano_sparse._layer_quant_config(config, missing, ("wq", "wk", "wv")) is None
+    wrapped = "language_model.model.layers.7.self_attn"
+    assert nano_sparse._layer_quant_config(config, wrapped, ("wq", "wk", "wv")) is config
 
 
 def _make_experts(description, *, num_experts=1, hidden_size=4, intermediate_size=8):
@@ -140,6 +142,23 @@ def test_w8a8_experts_parameters():
     assert bf16.w8a8 is False
     assert bf16.w1.dtype == torch.bfloat16
     assert not hasattr(bf16, "w1_scale")
+
+    with patch.object(nano_moe, "get_tensor_model_parallel_world_size", return_value=1):
+        wrapped = nano_moe.NanoExperts(
+            num_experts=1,
+            hidden_size=4,
+            intermediate_size=8,
+            top_k=1,
+            renormalize=True,
+            custom_routing_function=lambda x, logits, top_k, renorm: (
+                torch.ones((x.size(0), 1)),
+                torch.zeros((x.size(0), 1), dtype=torch.long),
+            ),
+            activation_clamped_relu2_limit=16.0,
+            quant_config=SimpleNamespace(quant_description=description),
+            prefix="language_model.model.layers.7.mlp.experts",
+        )
+    assert wrapped.w8a8 is True
 
 
 def test_w8a8_experts_forward_uses_quantized_grouped_matmul():

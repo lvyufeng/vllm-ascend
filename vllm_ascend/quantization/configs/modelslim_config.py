@@ -245,6 +245,19 @@ UPDATED_PACKED_MODULES_MAPPING: dict[str, dict[str, list[str]]] = {
 
 
 QUANT_MODEL_PREFIX_MAPPINGS = {
+    # Mistral 5 / Pixtral wraps the causal LM under ``language_model`` while
+    # the conversion description keeps the text-backbone namespace
+    # (``model.layers.*`` / ``lm_head.*``).
+    "mistral5": {
+        "language_model.model.": "model.",
+        "language_model.lm_head.": "lm_head.",
+        "language_model.lm_head": "lm_head",
+    },
+    "pixtral": {
+        "language_model.model.": "model.",
+        "language_model.lm_head.": "lm_head.",
+        "language_model.lm_head": "lm_head",
+    },
     "deepseek_v4": {
         # Multimodal checkpoints keep the text-backbone quantization keys in
         # the original causal-LM namespace (``model.*`` / ``lm_head.*``),

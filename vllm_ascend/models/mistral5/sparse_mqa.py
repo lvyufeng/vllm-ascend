@@ -39,6 +39,8 @@ from vllm_ascend.attention.attention_v1 import (
 )
 from vllm_ascend.core.kv_cache_interface import AscendPackedAttentionSpec
 
+from .config import quant_prefix_for_description
+
 _MQA_HEAD_DIM = 256
 _INDEXER_HEAD_DIM = 128
 _SPARSE_MQA_CACHE_ROW = _MQA_HEAD_DIM * 2 + _INDEXER_HEAD_DIM
@@ -462,6 +464,7 @@ def _layer_quant_config(quant_config, prefix: str, shard_names: tuple[str, ...])
     description = getattr(quant_config, "quant_description", None)
     if not isinstance(description, dict):
         return quant_config
+    prefix = quant_prefix_for_description(prefix)
     for shard in shard_names:
         key = f"{prefix}.{shard}.weight"
         if description.get(key) not in (None, "FLOAT"):
