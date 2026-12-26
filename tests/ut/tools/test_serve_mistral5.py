@@ -49,6 +49,7 @@ class TestNanoService(unittest.TestCase):
             self.assertEqual(json.loads(auth_file.read_text()), {"api-key": [token]})
             self.assertNotIn("VLLM_API_KEY", env)
             self.assertNotIn("VLLM_DEBUG_LOG_API_SERVER_RESPONSE", env)
+            self.assertEqual((env["VLLM_MAX_N_SEQUENCES"], env["VLLM_MAX_COMPLETION_PROMPTS"]), ("1", "1"))
             self.assertNotIn(token, state.read_text())
             self.assertNotIn(token, " ".join(cmd))
             self.assertEqual(cmd[cmd.index("--host") + 1], "127.0.0.1")

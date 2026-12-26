@@ -6,7 +6,8 @@ Activate the vLLM/CANN environment first. Example:
     python examples/serve_mistral5.py --state-dir ~/nano check
     python examples/serve_mistral5.py --state-dir ~/nano stop
 
-The API key protects /v1, not all vLLM routes. Never expose this port directly.
+Only the two generation endpoints, model listing and local probes are enabled.
+The API key protects /v1, not the probes. Never expose this port directly.
 For supervised deployments use the same vLLM arguments with a process manager.
 """
 
@@ -60,6 +61,7 @@ def serve_args(args) -> list[str]:
     return [
         executable, "serve", str(model), "--served-model-name", MODEL,
         "--host", HOST, "--port", str(args.port),
+        "--middleware", "vllm_ascend.models.mistral5.serving.NanoTextRoutes",
         "--tokenizer-mode", "mistral", "--config-format", "mistral", "--load-format", "mistral",
         "--reasoning-parser", "mistral", "--tool-call-parser", "mistral", "--enable-auto-tool-choice",
         "--language-model-only", "--dtype", "bfloat16", *quant,
@@ -134,8 +136,13 @@ def start(args, state: Path, key: Path) -> dict:
     command.extend(["--config", str(private_config(key))])
     # The Python frontend redacts api_key in its startup summary. A secondary
     # Rust frontend would receive the parsed arguments on its command line.
-    env = dict(os.environ, VLLM_USE_RUST_FRONTEND="0")
-    for name in ("VLLM_API_KEY", "VLLM_DEBUG_LOG_API_SERVER_RESPONSE", "VLLM_SERVER_DEV_MODE"):
+    env = dict(os.environ, VLLM_USE_RUST_FRONTEND="0", VLLM_MAX_N_SEQUENCES="1", VLLM_MAX_COMPLETION_PROMPTS="1")
+    for name in (
+        "VLLM_API_KEY",
+        "VLLM_DEBUG_LOG_API_SERVER_RESPONSE",
+        "VLLM_SERVER_DEV_MODE",
+        "VLLM_ALLOW_RUNTIME_LORA_UPDATING",
+    ):
         env.pop(name, None)
     log_path = state.parent / f"serve-{time.time_ns()}.log"
     with log_path.open("xb") as log:
@@ -178,6 +185,10 @@ def check(record: dict, key: Path, generate: bool) -> None:
         models = f"{base}/v1/models"
         if client.get(models, timeout=10, allow_redirects=False).status_code != 401:
             raise RuntimeError("The API did not reject an unauthenticated request")
+        if "--middleware" in record["argv"]:
+            blocked = client.post(f"{base}/invocations", json={}, timeout=10, allow_redirects=False)
+            if blocked.status_code != 404:
+                raise RuntimeError("Unexpected inference route; do not send traffic")
         client.headers["Authorization"] = f"Bearer {read_key(key)}"
         response = client.get(models, timeout=10, allow_redirects=False)
         expect_ok(response)
