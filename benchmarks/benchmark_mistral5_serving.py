@@ -23,6 +23,7 @@ import regex as re
 MODEL = "nemochonk-nano"
 GAUGES = ("num_requests_running", "num_requests_waiting", "kv_cache_usage_perc")
 COUNTERS = (
+    "admission_rejections_total",
     "num_preemptions_total",
     "spec_decode_num_drafts_total",
     "spec_decode_num_draft_tokens_total",
@@ -62,7 +63,7 @@ def prompt(args, index: int) -> tuple[dict, str]:
         )
         # return_token_ids would echo all 130K prompt IDs on the first SSE
         # event. Avoid an oversized event (and measuring JSON instead of TTFT).
-        return {"prompt": text, "max_tokens": 4}, code
+        return {"prompt": text, "max_tokens": args.needle_tokens}, code
     return {
         "prompt": "The capital of France is",
         "max_tokens": args.max_tokens,
@@ -86,7 +87,12 @@ async def read_stream(response, started: float, request: dict, expected: str) ->
             break
         frame = json.loads(data)
         if "error" in frame:
-            return {"error": f"stream_{frame['error'].get('code', 'error')}"}
+            # Admission may fail after HTTP 200 commits headers but before the
+            # first token. Never classify a partial generation as retryable.
+            error = frame["error"]
+            if first is None and isinstance(error, dict) and str(error.get("code")) == "503":
+                return {"error": "stream_503"}
+            return {"error": "stream_error"}
         usage = frame.get("usage") or usage
         for choice in frame.get("choices", []):
             delta = choice.get("delta", {})
@@ -112,8 +118,10 @@ async def read_stream(response, started: float, request: dict, expected: str) ->
     elif request.get("ignore_eos"):
         correct = n == request["max_tokens"] and text.startswith(expected)
     else:
-        number = re.match(r"\d+", text)
-        correct = number is not None and number[0] == expected
+        # An early needle can elicit a whole sentence before EOS. Accept
+        # either form on line one, never a later guess or a partial number.
+        match = re.fullmatch(r"(?:The secret code is )?([0-9]+)\.?", text.partition("\n")[0].strip(), re.I)
+        correct = match is not None and match[1] == expected
     return {
         "correct": correct,
         "prompt": usage["prompt_tokens"],
@@ -155,7 +163,8 @@ async def metrics(client) -> dict[str, float]:
             continue
         name = line[5:].partition("{")[0]
         if name in GAUGES + COUNTERS:
-            values[name] = float(line.rsplit(" ", 1)[1])
+            # Admission rejections have separate series for request and token limits.
+            values[name] = values.get(name, 0.0) + float(line.rsplit(" ", 1)[1])
     if not all(name in values for name in GAUGES):
         raise RuntimeError("Missing vLLM metrics for the target model")
     return values
@@ -218,17 +227,31 @@ async def benchmark(client, args, concurrency: int) -> dict:
     report.update(workload=args.workload, concurrency=concurrency, peak=peak, counters=delta)
     if args.workload in ("needle", "mixed"):
         report["position"] = args.position
+        report["needle_tokens"] = args.needle_tokens
         report["retrieval"] = rows[:1] if args.workload == "mixed" else rows
         if args.workload == "mixed":
             report["short"] = summarize(rows[1:], elapsed)
     return report
 
 
+def validated(report: dict, expect_rejections: bool) -> bool:
+    errors = report["errors"]
+    if report["incorrect"] or not report["completed"] or report["counters"].get("num_preemptions_total"):
+        return False
+    if not expect_rejections:
+        return not errors
+    return (
+        bool(errors)
+        and set(errors) <= {"http_503", "stream_503"}
+        and report["counters"].get("admission_rejections_total") == sum(errors.values())
+    )
+
+
 async def main(args) -> bool:
     if not 1 <= args.port <= 65535 or min(args.rounds, args.reps, *args.concurrency) < 1:
         raise ValueError("Expected positive counts and a valid port")
-    if max(args.concurrency) > 128 or not 1 <= args.max_tokens <= 8192 or args.reps > 13100:
-        raise ValueError("Stay within 128 clients, 8192 output tokens and 13100 filler repetitions")
+    if max(args.concurrency) > 128 or not 1 <= args.max_tokens <= 8192 or args.reps > 13103:
+        raise ValueError("Stay within 128 clients, 8192 output tokens and 13103 filler repetitions")
     if args.workload == "mixed" and args.rounds != 1:
         raise ValueError("Use --rounds 1 for one needle interleaved with short questions")
     token = args.api_key_file.read_text().strip()
@@ -251,9 +274,7 @@ async def main(args) -> bool:
             report = await benchmark(client, args, concurrency)
             report["model"] = Path(model["root"]).name
             print(json.dumps(report, allow_nan=False), flush=True)
-            errors = set(report["errors"])
-            expected_errors = {"http_503"} if args.expect_rejections else set()
-            if report["incorrect"] or not report["completed"] or errors != expected_errors:
+            if not validated(report, args.expect_rejections):
                 success = False
     return success
 
@@ -267,7 +288,12 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=1, help="Measured requests per client")
     parser.add_argument("--max-tokens", type=int, default=128, help="Fixed length, or chat budget including reasoning")
     parser.add_argument("--reps", type=int, default=13000, help="Filler repetitions for needle and mixed")
+    parser.add_argument("--needle-tokens", type=int, choices=(4, 16), default=16, help="Needle reply budget")
     parser.add_argument("--position", choices=("start", "middle", "end"), default="middle")
     parser.add_argument("--no-warmup", action="store_true")
-    parser.add_argument("--expect-rejections", action="store_true", help="Require HTTP 503 and successful completions")
+    parser.add_argument(
+        "--expect-rejections",
+        action="store_true",
+        help="Require both successes and verified HTTP or pre-token SSE 503s",
+    )
     raise SystemExit(0 if asyncio.run(main(parser.parse_args())) else 1)
