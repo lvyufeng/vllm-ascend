@@ -3,8 +3,9 @@
 
 Activate the vLLM/CANN environment first. Example:
     python examples/serve_mistral5.py --state-dir ~/nano start /models/nano
-    python examples/serve_mistral5.py --state-dir ~/nano check
-    python examples/serve_mistral5.py --state-dir ~/nano stop
+    python examples/serve_mistral5.py --state-dir ~/nano wait
+    python examples/serve_mistral5.py --state-dir ~/nano metrics
+    python examples/serve_mistral5.py --state-dir ~/nano stop --if-idle
 
 Only the two generation endpoints, model listing and local probes are enabled.
 The API key protects /v1, not the probes. Never expose this port directly.
@@ -16,6 +17,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
 import secrets
 import shutil
@@ -28,11 +30,13 @@ from pathlib import Path
 
 import psutil
 import requests
+from prometheus_client.parser import text_string_to_metric_families
 
 HOST = "127.0.0.1"
 MODEL = "nemochonk-nano"
 CONTEXT = 131072
 DRAIN_SECONDS = 90
+IDLE_GAUGES = ("num_requests_running", "num_requests_waiting", "kv_cache_usage_perc")
 
 
 def serve_args(args) -> list[str]:
@@ -178,6 +182,53 @@ def expect_ok(response: requests.Response) -> None:
         raise requests.HTTPError(f"Unexpected HTTP {response.status_code} at {response.url}", response=response)
 
 
+def parse_metrics(text: str) -> dict[str, float]:
+    """Select one TP replica. Do not export arbitrary labels, paths or config fields."""
+    names = IDLE_GAUGES + (
+        "num_preemptions_total",
+        "prompt_tokens_total",
+        "generation_tokens_total",
+        "spec_decode_num_draft_tokens_total",
+        "spec_decode_num_accepted_tokens_total",
+    )
+    values: dict[str, float] = {}
+    for family in text_string_to_metric_families(text):
+        for sample in family.samples:
+            if not sample.name.startswith("vllm:") or sample.labels.get("model_name") != MODEL:
+                continue
+            name = sample.name.removeprefix("vllm:")
+            if name == "request_success_total" and sample.labels.get("finished_reason") in (
+                "stop",
+                "length",
+                "abort",
+                "error",
+                "repetition",
+            ):
+                name = f"finished_{sample.labels['finished_reason']}_total"
+            elif name == "admission_rejections_total" and sample.labels.get("reason") in (
+                "max_num_queued_reqs",
+                "max_num_queued_tokens",
+            ):
+                name = f"rejected_{sample.labels['reason']}_total"
+            elif name not in names:
+                continue
+            if name in values or not math.isfinite(sample.value) or sample.value < 0:
+                raise ValueError(f"Invalid or ambiguous Nano metric: {name}")
+            values[name] = sample.value
+    if not all(key in values for key in IDLE_GAUGES):
+        raise ValueError("Missing Nano running, waiting or KV gauge")
+    return values
+
+
+def snapshot(record: dict) -> dict:
+    with requests.Session() as client:
+        client.trust_env = False
+        response = client.get(f"http://{HOST}:{record['port']}/metrics", timeout=10, allow_redirects=False)
+        expect_ok(response)
+        stats = parse_metrics(response.text)
+    return dict(pid=record["pid"], idle=all(stats[name] == 0 for name in IDLE_GAUGES), **stats)
+
+
 def check(record: dict, key: Path, generate: bool) -> None:
     base = f"http://{HOST}:{record['port']}"
     with requests.Session() as client:
@@ -271,8 +322,16 @@ def main() -> None:
         help="Admit prefills every N engine steps while decoding (1 allows interleaving on every step)",
     )
     launch.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=True)
-    for name in ("status", "check", "stop"):
+    for name in ("status", "check"):
         actions.add_parser(name)
+    for name in ("metrics", "stop"):
+        action = actions.add_parser(name)
+        action.add_argument("--expect-pid", type=int, help="Refuse to act on a replacement server")
+        action.add_argument(
+            "--if-idle",
+            action="store_true",
+            help="Require zero running, waiting and KV usage; block new admissions first",
+        )
     actions.add_parser("wait").add_argument("--timeout", type=int, default=1200)
     args = parser.parse_args()
     os.umask(0o077)
@@ -292,6 +351,17 @@ def main() -> None:
             return
         if not proc:
             parser.error("Not running")
+        if args.action in ("metrics", "stop"):
+            if args.expect_pid is not None and proc.pid != args.expect_pid:
+                parser.error("Different server PID; check status before proceeding")
+            if args.action == "metrics" or args.if_idle:
+                stats = snapshot(record)
+                if args.action == "metrics":
+                    print(json.dumps(stats, allow_nan=False))
+                if args.if_idle and not stats["idle"]:
+                    parser.error("Server is busy; stop new admissions and wait for it to drain")
+                if args.action == "metrics":
+                    return
         if args.action == "stop":
             stop(proc)
             return

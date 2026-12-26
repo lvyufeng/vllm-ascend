@@ -82,3 +82,50 @@ class TestNanoService(unittest.TestCase):
         record = {"pid": os.getpid(), "created": 0.0, "argv": ["/env/bin/vllm", "serve", "/models/nano"]}
         with self.assertRaisesRegex(RuntimeError, "identity mismatch"):
             serve.owned_process(record)
+
+    def test_idle_gauges_must_be_unambiguous_and_for_this_model(self):
+        running = 'vllm:num_requests_running{model_name="nemochonk-nano",engine="0"} 0\n'
+        other = (
+            'vllm:num_requests_running{model_name="other"} 42\n'
+            'vllm:num_requests_waiting{model_name="nemochonk-nano"} 0\n'
+            'vllm:kv_cache_usage_perc{model_name="nemochonk-nano"} 0.25\n'
+            'vllm:request_success_total{model_name="nemochonk-nano",finished_reason="error"} 2\n'
+            'vllm:admission_rejections_total{model_name="nemochonk-nano",reason="max_num_queued_tokens"} 3\n'
+        )
+        values = serve.parse_metrics(running + other)
+        self.assertEqual(values["num_requests_running"], 0)
+        self.assertEqual(values["finished_error_total"], 2)
+        self.assertEqual(values["rejected_max_num_queued_tokens_total"], 3)
+        for bad in ("", running + running, running.replace("} 0", "} NaN"), running.replace("} 0", "} -1")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                serve.parse_metrics(bad + other)
+
+    def test_checked_stop_never_signals_a_busy_or_replaced_replica(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "server.json"
+            state.write_text(json.dumps({"pid": 123, "port": 8000}))
+            for pid, busy in (
+                (123, "num_requests_running"),
+                (123, "num_requests_waiting"),
+                (123, "kv_cache_usage_perc"),
+                (124, None),
+            ):
+                args = ["nano", "--state-dir", directory, "stop", "--if-idle", "--expect-pid", str(pid)]
+                with (
+                    self.subTest(pid=pid, busy=busy),
+                    patch("sys.argv", args),
+                    patch("sys.stderr"),
+                    patch.object(serve.os, "umask"),
+                    patch.object(serve, "owned_process", return_value=SimpleNamespace(pid=123)),
+                    patch.object(serve, "stop") as stop,
+                    patch.object(serve.requests, "Session") as session,
+                ):
+                    response = session.return_value.__enter__.return_value.get.return_value
+                    response.status_code = 200
+                    response.text = "".join(
+                        f'vllm:{key}{{model_name="nemochonk-nano"}} {int(key == busy)}\n' for key in serve.IDLE_GAUGES
+                    )
+                    with self.assertRaises(SystemExit) as error:
+                        serve.main()
+                    self.assertNotEqual(error.exception.code, 0)
+                    stop.assert_not_called()
