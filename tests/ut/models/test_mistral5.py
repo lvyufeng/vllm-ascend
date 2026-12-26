@@ -114,8 +114,18 @@ class TestMistral5Nano(unittest.TestCase):
         )
         self.assertEqual(spec.page_size_bytes, 128 * 1 * (256 + 256 + 128) * 2)
         shapes, dtypes = spec.get_packed_cache_layout(128)
-        self.assertEqual(shapes, ((128, 1, 640),))
-        self.assertEqual(dtypes, (torch.bfloat16,))
+        self.assertEqual(shapes, ((128, 1, 512), (128, 1, 128)))
+        self.assertEqual(dtypes, (torch.bfloat16, torch.bfloat16))
+        runtime_shapes, runtime_dtypes = (
+            sparse.AscendMistral5SparseMQABackend.get_runtime_shapes_and_dtypes(
+                spec, 5, kernel_block_size=128
+            )
+        )
+        self.assertEqual(
+            runtime_shapes,
+            ((5, 128, 1, 512), (5, 128, 1, 128)),
+        )
+        self.assertEqual(runtime_dtypes, (torch.bfloat16, torch.bfloat16))
         self.assertEqual(sparse.AscendMistral5SparseMQABackend.get_kv_cache_shape(5, 128, 1, 256), (5, 128, 1, 640))
 
     def test_sparse_mqa_impl_slices_metadata(self):

@@ -4,18 +4,17 @@
 The eight DSA blocks of the preview checkpoint use one MQA KV head with
 ``head_dim=256`` and a ``topk=2048`` lightning indexer.  Ascend's
 ``npu_sparse_flash_attention`` kernel requires ``qk_head_dim == v_head_dim ==
-512``.  We therefore store one combined row per token::
-
-    [K(256) | V(256) | indexer_K(128)]
-
-The main attention kernel reads the first 512 lanes as ``key=value`` (the
-query is padded with 256 zeros, so its dot product only sees ``K`` and the
-second half of the output is the weighted sum of ``V``).  The indexer key
-lives in the remaining 128 lanes and is read through a strided view, which
-keeps the indexer cache in the same paged block table as the MQA cache.
+512``.  We therefore store a contiguous ``[K(256) | V(256)]`` page plane and
+a contiguous indexer-key plane for each layer (two components of the packed
+attention cache).  The main attention kernel reads the first plane as
+``key=value`` (the query is padded with 256 zeros, so its dot product only
+sees ``K`` and the second half of the output is the weighted sum of ``V``).
+Keeping both planes contiguous avoids the full-prefix contiguous copy the
+Ascend sparse kernel otherwise performs for a strided cache view.
 """
 
 from dataclasses import dataclass, fields
+import os
 
 import torch
 import torch.nn.functional as F
@@ -51,14 +50,17 @@ def _write_sparse_mqa_cache_kernel(
     k_ptr,
     v_ptr,
     ik_ptr,
-    cache_ptr,
+    kv_cache_ptr,
+    ik_cache_ptr,
     slot_ptr,
     num_tokens,
     k_tok_stride,
     v_tok_stride,
     ik_tok_stride,
-    cache_block_stride,
-    cache_tok_stride,
+    kv_block_stride,
+    kv_tok_stride,
+    ik_block_stride,
+    ik_tok_stride_cache,
     block_size,
     HAS_INDEXER: tl.constexpr,
 ):
@@ -70,23 +72,25 @@ def _write_sparse_mqa_cache_kernel(
         return
     block = slot // block_size
     offset = slot - block * block_size
-    row = cache_ptr + block * cache_block_stride + offset * cache_tok_stride
+    row = kv_cache_ptr + block * kv_block_stride + offset * kv_tok_stride
     offs = tl.arange(0, 256)
     kv = tl.load(k_ptr + pid * k_tok_stride + offs)
     tl.store(row + offs, kv)
     vv = tl.load(v_ptr + pid * v_tok_stride + offs)
     tl.store(row + 256 + offs, vv)
     if HAS_INDEXER:
+        ik_row = ik_cache_ptr + block * ik_block_stride + offset * ik_tok_stride_cache
         offs_i = tl.arange(0, 128)
         ik = tl.load(ik_ptr + pid * ik_tok_stride + offs_i)
-        tl.store(row + 512 + offs_i, ik)
+        tl.store(ik_row + offs_i, ik)
 
 
 def _write_sparse_mqa_cache(
     key: torch.Tensor,
     value: torch.Tensor,
     indexer_key: torch.Tensor | None,
-    cache: torch.Tensor,
+    kv_cache: torch.Tensor,
+    indexer_cache: torch.Tensor | None,
     slot_mapping: torch.Tensor,
     num_tokens: int,
 ) -> None:
@@ -94,19 +98,23 @@ def _write_sparse_mqa_cache(
         return
     has_indexer = indexer_key is not None
     ik = indexer_key if has_indexer else key
+    ik_cache = indexer_cache if has_indexer else kv_cache
     _write_sparse_mqa_cache_kernel[(num_tokens,)](
         key,
         value,
         ik,
-        cache,
+        kv_cache,
+        ik_cache,
         slot_mapping,
         num_tokens,
         key.stride(0),
         value.stride(0),
         ik.stride(0) if has_indexer else 0,
-        cache.stride(0),
-        cache.stride(1),
-        cache.shape[1],
+        kv_cache.stride(0),
+        kv_cache.stride(1),
+        ik_cache.stride(0) if has_indexer else 0,
+        ik_cache.stride(1) if has_indexer else 0,
+        kv_cache.shape[1],
         HAS_INDEXER=has_indexer,
     )
 
@@ -171,8 +179,10 @@ class AscendMistral5SparseMQACacheSpec(AscendPackedAttentionSpec):
     def get_packed_cache_layout(
         self, kernel_block_size: int
     ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
-        row = self.head_size + self.head_size_v + _INDEXER_HEAD_DIM
-        return (((kernel_block_size, self.num_kv_heads, row),), (self.dtype,))
+        kv_row = self.head_size + self.head_size_v
+        rv = (kernel_block_size, self.num_kv_heads, kv_row)
+        ik = (kernel_block_size, self.num_kv_heads, _INDEXER_HEAD_DIM)
+        return ((rv, ik), (self.dtype, self.dtype))
 
 
 class AscendMistral5SparseMQABackend(AscendAttentionBackend):
@@ -228,8 +238,14 @@ class AscendMistral5SparseMQABackend(AscendAttentionBackend):
         if block_size <= 0 or spec.block_size % block_size:
             raise ValueError("Attention kernel block size must divide the manager block size.")
         runtime_blocks = num_blocks * (spec.block_size // block_size)
-        row = spec.head_size + spec.head_size_v + _INDEXER_HEAD_DIM
-        return (((runtime_blocks, block_size, spec.num_kv_heads, row),), (spec.dtype,))
+        kv_row = spec.head_size + spec.head_size_v
+        return (
+            (
+                (runtime_blocks, block_size, spec.num_kv_heads, kv_row),
+                (runtime_blocks, block_size, spec.num_kv_heads, _INDEXER_HEAD_DIM),
+            ),
+            (spec.dtype, spec.dtype),
+        )
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
@@ -357,9 +373,29 @@ class AscendMistral5SparseMQABackendImpl(AttentionImpl):
             return output.fill_(0)
         block_table, seq_lens, actual_query, slot_mapping = metadata
 
-        cache = kv_cache[0] if isinstance(kv_cache, (tuple, list)) else kv_cache
-        if cache is None or cache.numel() == 0:
+        if isinstance(kv_cache, (tuple, list)):
+            if len(kv_cache) < 2 or kv_cache[0] is None or kv_cache[1] is None:
+                raise RuntimeError("Mistral 5 sparse MQA needs both cache components")
+            kv_tensor, indexer_tensor = kv_cache[0], kv_cache[1]
+        else:
+            # Backwards-compatible single-tensor layout for tests/tools.
+            cache = kv_cache
+            if cache is None or cache.numel() == 0:
+                raise RuntimeError("Mistral 5 sparse MQA cache is not bound")
+            kv_tensor = cache[..., :512]
+            indexer_tensor = cache[..., 512:640]
+        if kv_tensor is None or kv_tensor.numel() == 0:
             raise RuntimeError("Mistral 5 sparse MQA cache is not bound")
+        if os.environ.get("NANO_DEBUG_SPARSE_LAYOUT") == "1" and not getattr(
+            self, "_layout_logged", False
+        ):
+            self._layout_logged = True
+            print(
+                "[NANO_DBG] kv", tuple(kv_tensor.shape), kv_tensor.stride(),
+                kv_tensor.is_contiguous(), "ik", tuple(indexer_tensor.shape),
+                indexer_tensor.stride(), indexer_tensor.is_contiguous(),
+                flush=True,
+            )
         if key is None or value is None:
             raise RuntimeError("Mistral 5 sparse MQA requires key and value inputs")
         key = key[:num_tokens]
@@ -378,14 +414,12 @@ class AscendMistral5SparseMQABackendImpl(AttentionImpl):
 
         # Store K/V and the indexer key in the same paged block table.
         _write_sparse_mqa_cache(
-            key, value, indexer_k, cache, slot_mapping, num_tokens
+            key, value, indexer_k, kv_tensor, indexer_tensor, slot_mapping, num_tokens
         )
 
-        # The indexer key cache is the trailing 128 lanes of every cache row.
-        indexer_key_cache = cache[..., 512:640]
         topk_result = torch_npu.npu_lightning_indexer(
             query=indexer_q,
-            key=indexer_key_cache,
+            key=indexer_tensor,
             weights=indexer_weights,
             actual_seq_lengths_query=actual_query,
             actual_seq_lengths_key=seq_lens,
@@ -400,8 +434,8 @@ class AscendMistral5SparseMQABackendImpl(AttentionImpl):
         query_pad = F.pad(query[:num_tokens], (0, 256))
         result = torch.ops._C_ascend.npu_sparse_flash_attention(
             query=query_pad,
-            key=cache[..., :512],
-            value=cache[..., :512],
+            key=kv_tensor,
+            value=kv_tensor,
             sparse_indices=topk_indices,
             scale_value=self.scale,
             sparse_block_size=1,
