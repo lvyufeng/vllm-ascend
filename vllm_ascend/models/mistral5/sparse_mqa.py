@@ -14,7 +14,6 @@ Ascend sparse kernel otherwise performs for a strided cache view.
 """
 
 from dataclasses import dataclass, fields
-import os
 
 import torch
 import torch.nn.functional as F
@@ -386,16 +385,6 @@ class AscendMistral5SparseMQABackendImpl(AttentionImpl):
             indexer_tensor = cache[..., 512:640]
         if kv_tensor is None or kv_tensor.numel() == 0:
             raise RuntimeError("Mistral 5 sparse MQA cache is not bound")
-        if os.environ.get("NANO_DEBUG_SPARSE_LAYOUT") == "1" and not getattr(
-            self, "_layout_logged", False
-        ):
-            self._layout_logged = True
-            print(
-                "[NANO_DBG] kv", tuple(kv_tensor.shape), kv_tensor.stride(),
-                kv_tensor.is_contiguous(), "ik", tuple(indexer_tensor.shape),
-                indexer_tensor.stride(), indexer_tensor.is_contiguous(),
-                flush=True,
-            )
         if key is None or value is None:
             raise RuntimeError("Mistral 5 sparse MQA requires key and value inputs")
         key = key[:num_tokens]
