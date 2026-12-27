@@ -2,9 +2,9 @@
 
 ## 1 Introduction
 
-Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) is a sparse Mixture-of-Experts model with multimodal capability. Its text backbone combines gated delta-product (GDP) blocks with sparse MQA and indexer attention blocks, and includes native MTP-3 speculative decoding. The text path is the validated baseline; this branch also implements the Pixtral vision tower, `patch_merge` projector, image processor wiring and an opt-in `--vision` launcher switch (CPU unit tests cover the vision path; run an end-to-end image check on your stack before relying on it). The checkpoint stores routed experts as packed MXFP4 (E2M1 values with UE8M0 block scales), attention and dense weights in BF16, and some unquantized weights such as the router in FP32.
+Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) is a sparse Mixture-of-Experts model with multimodal capability. Its text backbone combines gated delta-product (GDP) blocks with sparse MQA and indexer attention blocks, and includes native MTP-3 speculative decoding. The checkpoint stores routed experts as packed MXFP4 (E2M1 values with UE8M0 block scales), attention and dense weights in BF16, and some unquantized weights such as the router in FP32.
 
-This guide covers single-node deployment on 4 × Ascend 910C devices (A3, 8 dies total) with TP8, optional W8A8 conversion, loopback-only serving, functional verification, accuracy comparison, and performance evaluation. The text path is enabled by default; image input is enabled with the launcher's `--vision` switch. It does not cover video/audio input, prefix caching, or multi-node deployment. This is an experimental development-branch deployment: it is not part of a published vLLM Ascend release, no released image is claimed to contain it, and the configuration may change.
+This guide covers loopback-only deployment on 4 × Ascend 910C devices (A3, 8 dies total) with TP8. Start with text generation, BF16 KV and prefix caching off. Test image input, hybrid prefix caching and C8 KV separately. These development-branch features are not a production support commitment or part of a published release. Video, audio and multi-node serving are outside this guide.
 
 Validated development stack:
 
@@ -31,13 +31,14 @@ The following features are the ones exercised by the commands in this guide. Oth
 | Tensor parallelism 8 | Validated | `--tensor-parallel-size 8` |
 | Native packed MXFP4 experts to BF16 | Validated baseline | original checkpoint, without `--quantization` |
 | W8A8_DYNAMIC conversion | Validated for EXP and ALL | `tools/convert_mistral5_w8a8.py`, then `--quantization ascend` |
-| Grouped fallback | Supported by the converter, not in the accuracy table | `--exclude-blocks` or `--exclude-regex` |
+| Grouped fallback | Validated for ALL excluding blocks 38 and 39 | `--exclude-blocks` or `--exclude-regex` |
 | MTP-3 speculative decoding | Validated | enabled by default in `examples/serve_mistral5.py` |
 | Decode-only ACL graph | Validated | `FULL_DECODE_ONLY` |
 | Context length | 131,072 tokens total per request | `--max-model-len 131072` |
 | INT8 (C8) main KV cache | Experimental, default off | launcher `--kv-int8` or `--kv-cache-dtype int8`; indexer and MTP draft stay BF16 |
-| Automatic prefix caching | Not used | keep `--no-enable-prefix-caching` |
-| Vision image input | Implemented; CPU unit-tested, end-to-end image check pending on this stack | add `--vision` to the launcher (removes `--language-model-only`) |
+| Hybrid prefix caching | Experimental, text with BF16 KV only | `--prefix-caching`; see [Section 6.2](#62-hybrid-prefix-caching-opt-in) before enabling |
+| Vision image input | Synthetic image and mixed-request smoke tests on TP8 | `--vision` with `--blocks 2048` |
+| Single-replica crash recovery | Validated on process exit, not a hang detector | `examples/supervise_mistral5.py` |
 | Data parallelism, pipeline parallelism, PD separation, multi-node | Not validated | use the single-node TP8 configuration |
 
 See the [Supported Models](../../user_guide/support_matrix/supported_models.md) and the [Feature Guide](../../user_guide/feature_guide/index.md) for the wider support matrix and feature configuration.
@@ -151,7 +152,7 @@ This profile was converted, served and measured with the configuration in [Secti
 
 ### 5.1 Single-Node Online Deployment
 
-Single-node deployment runs prefill and decode on one node with TP8 across the 8 dies. The service is loopback-only and is intended for local evaluation. `examples/serve_mistral5.py` fixes `--host 127.0.0.1`, enables MTP-3, disables prefix caching, and keeps private credentials out of the command line and environment.
+Single-node deployment runs prefill and decode together across the eight dies. The service is for local evaluation. `examples/serve_mistral5.py` fixes `--host 127.0.0.1`, enables MTP-3 and disables prefix caching by default. It keeps private credentials out of the command line and environment.
 
 Activate the CANN and vLLM environment first. In a new shell, define the model paths from [Section 3.1](#31-model-weight), then prepare a node-local private state directory and temporary directory:
 
@@ -196,10 +197,10 @@ For a machine-readable snapshot and a drain-safe shutdown, use `metrics` and the
 
 ```bash
 python examples/serve_mistral5.py --state-dir "$STATE_DIR" metrics
-python examples/serve_mistral5.py --state-dir "$STATE_DIR" stop --expect-pid <pid> --if-idle
+python examples/serve_mistral5.py --state-dir "$STATE_DIR" stop --expect-pid "${SERVER_PID:?set the verified server PID}" --if-idle
 ```
 
-`metrics` prints one JSON object with the running, waiting and KV gauges, the per-reason finish counters, both admission-rejection counters, preemptions, prompt and generation token totals, and the MTP draft and accepted totals. It contains no prompts, outputs, paths or credentials. `--if-idle` refuses to signal while any of the three gauges is non-zero, so stop new admissions first; `--expect-pid` refuses to act if the server was replaced. Plain `stop` remains available for a deliberate immediate shutdown.
+`metrics` prints one JSON object with the running, waiting and KV gauges, the per-reason finish counters, both admission-rejection counters, preemptions, prompt and generation token totals, and the MTP draft and accepted totals. When exported, `prefix_cache_{queries,hits}_total` count tokens and `mm_cache_{queries,hits}_total` count multimodal items. There are no prompts, outputs, paths or credentials. Stop admissions first. `--if-idle` refuses to signal while any of the three gauges is non-zero; `--expect-pid` refuses to act on a replacement server.
 
 Key scheduling options:
 
@@ -213,8 +214,9 @@ Key scheduling options:
 | `--mtp` / `--no-mtp` | enabled | enabled | Enables `{"method": "mtp", "num_speculative_tokens": 3}`. Use `--no-mtp` only for baseline or troubleshooting runs. |
 | `--kv-int8` | off | off | Adds `--kv-cache-dtype int8` and stores the DSA main KV plane as packed int8 C8 rows. The indexer key and MTP draft cache remain BF16. See [Section 11](#11-int8-c8-kv-cache-and-1m-context-feasibility). |
 | `--vision` | off | off (add it for images) | Removes `--language-model-only`, builds the Pixtral vision tower and switches the middleware to `NanoVisionRoutes` for base64 image requests. |
+| `--prefix-caching` | off | off | Enables aligned, local GDP and DSA state reuse. Incompatible with `--vision` and `--kv-int8`. |
 
-The script also sets `--max-model-len 131072`, `--no-enable-prefix-caching`, `--dtype bfloat16`, `--language-model-only`, `--gpu-memory-utilization 0.65`, `--override-generation-config '{"max_new_tokens":8192}'`, and `FULL_DECODE_ONLY`. With `--vision`, it omits `--language-model-only`; the rest of the command line is unchanged by default, so existing text deployments keep exactly the same argv. The context limit is the total prompt plus generated tokens. Prefix caching is deliberately disabled; do not add `--enable-prefix-caching` to this configuration.
+The baseline uses `--max-model-len 131072`, `--no-enable-prefix-caching`, `--dtype bfloat16`, `--language-model-only`, `--gpu-memory-utilization 0.65`, `--override-generation-config '{"max_new_tokens":8192}'`, and `FULL_DECODE_ONLY`. The context limit is the total prompt plus generated tokens.
 
 The vision tower adds about 1.65B BF16 parameters (roughly 0.41 GB per rank at TP8) plus image activations and encoder cache. If the vision launch approaches HBM limits, lower `--blocks` (for example to 2048), keep `--batch-tokens` at 8192, or try `--no-mtp` while validating. The W8A8 converter leaves vision/projector tensors in BF16 (`FLOAT` in `quant_model_description.json`).
 
@@ -228,13 +230,14 @@ The vision tower adds about 1.65B BF16 parameters (roughly 0.41 GB per rank at T
 
 For unattended evaluation, `examples/supervise_mistral5.py` wraps the launcher with crash recovery. It reuses the same state directory, ownership checks, launch arguments, private `auth.yaml` and process stop logic. It never copies or prints the API key, and it keeps the service on `127.0.0.1`.
 
-Start a detached supervisor with the recommended configuration:
+Use this **instead of** starting the server directly. Drain and stop any existing replica first. The supervisor accepts the same server options as the launcher:
 
 ```bash
 python examples/supervise_mistral5.py --state-dir "$STATE_DIR" \
   start "$CONVERTED_MODEL_PATH" \
   --seqs 32 --blocks 4096 --long-prefill-tokens 2048 --prefill-interval 8
 python examples/supervise_mistral5.py --state-dir "$STATE_DIR" status
+python examples/serve_mistral5.py --state-dir "$STATE_DIR" wait --timeout 1800
 ```
 
 Use `run` instead of `start` to keep the supervisor in the foreground (for example under a service manager). `status` reports the ownership-checked supervisor and replica PIDs; it does not read or display credentials. The supervisor writes its own `supervisor.json` and `supervisor.log` (0600) in the state directory. The log contains only lifecycle events, with credentials redacted and no prompts or generated output; it is not an access log.
@@ -246,16 +249,33 @@ If the API server dies abnormally, its `VLLM::EngineCore` and `VLLM::Worker_TP*`
 Stop the supervised replica through the supervisor so it is not mistaken for a crash:
 
 ```bash
-python examples/supervise_mistral5.py --state-dir "$STATE_DIR" stop --if-idle --expect-pid <server pid>
+python examples/supervise_mistral5.py --state-dir "$STATE_DIR" stop --if-idle --expect-pid "${SERVER_PID:?set the verified server PID}"
 ```
 
-The supervisor drains the child through the launcher, records a deliberate stop and exits without restarting it. Sending `SIGTERM`/`SIGINT` to the supervisor, or stopping the child through the launcher's guarded `stop` (which sends `SIGTERM`), is also treated as deliberate. `SIGKILL`, a segfault or any other abnormal exit is restarted.
+The supervisor drains the child through the launcher, records a deliberate stop and exits without restarting it. In an isolated crash test the API parent died, the supervisor reclaimed the recorded engine and workers, and the replacement passed the readiness check about 327 seconds later. That includes the 5-second backoff and model startup. This is downtime, not failover. A live but unresponsive process requires separate health monitoring.
 
 **Boundaries.** The supervisor does not expose the service, authenticate clients or replace the gateway. Refuse-to-start checks reject a second supervisor and any already-running owned replica; never use `pkill -f`. If the supervisor itself is killed with `SIGKILL`, its child keeps running and a new supervisor refuses to start until that replica is stopped with `examples/serve_mistral5.py ... stop --if-idle`. Do not run the launcher's `start` while a supervisor is active; use the supervisor's `stop`/`status` paths.
 
-**Rollback.** Run `supervise_mistral5.py ... stop --if-idle`, confirm `status` reports no running supervisor or replica, then start and stop the service with `examples/serve_mistral5.py` exactly as in [Section 5.1](#51-single-node-online-deployment). `supervisor.json` and `supervisor.log` can be left in place or removed after the supervisor exits; the launcher does not depend on them.
+**Rollback.** Use the guarded supervisor stop above, confirm `status` reports no running supervisor or replica and no cleanup failures, then return to [Section 5.1](#51-single-node-online-deployment). Retain the private state for investigation if cleanup failed.
 
-### 5.3 Multi-Node Online Deployment
+### 5.3 Loopback TLS Gateway
+
+The optional `examples/mistral5_gateway` directory contains source, not an nginx binary or credentials. Copy the clean directory outside the checkout as a non-root user. Install nginx with its matching HTTP Perl module and Perl bindings, OpenSSL and Python 3. See `examples/mistral5_gateway/README.md` for rootless installation and a mock test. On the gateway host, with the text replica ready:
+
+```bash
+umask 077
+cp -r examples/mistral5_gateway "$HOME/nano-gateway"
+cd "$HOME/nano-gateway"
+./gateway.sh check
+./gateway.sh start
+./gateway.sh verify --state-dir "$STATE_DIR"
+```
+
+TLS listens on `127.0.0.1:18443`. The plaintext listener on `127.0.0.1:18444` redirects; never send credentials there. The verifier checks the certificate and host name, reads the private key file locally and prints only verdicts. Replace the generated self-signed certificate with a trusted internal certificate before shared use. Run `./gateway.sh stop` and verify the listeners have closed to roll back without stopping the backend.
+
+This gateway exposes only `GET /v1/models` and the two generation POST routes. It blocks the local probes, limits requests to 2 MiB, checks the top-level field list and limits each credential to 5 requests/s with a burst of 10. It forwards the Bearer token for backend authentication. This is **one shared credential**, not user isolation, token-based quotas or a public API. Use the direct loopback endpoint for benchmarks, cache salts, log probabilities and large images. Keep prefill and decode together on this single TP8 replica.
+
+### 5.4 Multi-Node Online Deployment
 
 Not covered by this experimental validation. Use the single-node TP8 configuration in [Section 5.1](#51-single-node-online-deployment).
 
@@ -308,12 +328,14 @@ python benchmarks/check_mistral5_api.py --api-key-file "$STATE_DIR/api.key" --gu
 
 ### 6.1 Vision Input (Opt-In)
 
-Start the server with `--vision` added to `start`:
+After stopping the text replica, start the image profile. The tested checkpoint was W8A8 EXP:
 
 ```bash
 python examples/serve_mistral5.py --state-dir "$STATE_DIR" \
-  start "$MODEL_PATH" --vision \
-  --seqs 32 --blocks 4096 --long-prefill-tokens 2048 --prefill-interval 8
+  start "$CONVERTED_MODEL_PATH" --vision \
+  --seqs 32 --blocks 2048 --long-prefill-tokens 2048 --prefill-interval 8
+python examples/serve_mistral5.py --state-dir "$STATE_DIR" wait --timeout 1800
+python benchmarks/check_mistral5_vision.py --api-key-file "$STATE_DIR/api.key"
 ```
 
 `--vision` is a launcher-only switch; the server's HTTP API is still OpenAI-compatible. Send one image in a chat message as an `image_url` (a data URI is the simplest loopback form):
@@ -348,7 +370,9 @@ response = session.post(
             ],
         }],
         "temperature": 0,
-        "max_tokens": 64,
+        "reasoning_effort": "low",
+        "include_reasoning": False,
+        "max_tokens": 256,
     },
     timeout=300,
     allow_redirects=False,
@@ -359,18 +383,49 @@ print(response.json()["choices"][0]["message"]["content"])
 
 Image input constraints:
 
-- Only the `image` modality is supported (`image_url` with a data URI or a URL reachable by the server). Video and audio are rejected.
+- Use inline `image_url` data URIs for trusted inputs. Do not permit untrusted remote URLs or local paths. The loopback size limit is not an outbound network policy. Video and audio are not supported.
 - The processor resizes images up to 1540 × 1540 pixels and to multiples of 28 pixels (patch size 14 × spatial merge 2). The largest image produces a 55 × 55 = 3025-token vision grid, i.e. 3025 image embeddings and 3080 prompt tokens including row breaks/end markers. The smallest 28 × 28 image produces one embedding token. A 224 × 224 image produces 64 embeddings.
 - The prompt template must be the Mistral chat template (`--tokenizer-mode mistral`, already set by the launcher) so that image placeholder tokens (`10`), break tokens (`12`) and end tokens (`13`) match `tekken.json`.
 - Image tokens count toward the 131,072-token context and toward `--max-num-batched-tokens`. Vision mode also allows a 64 MiB request body for base64 payloads.
-- The encoder result is cached per image hash by vLLM's multimodal processor cache; repeated requests with the same image avoid re-running the tower. Prefix caching remains disabled as for the text path.
+- The processor cache uses image hashes. Its item counters measure processor reuse, not whether the vision tower executed. Do not infer a hit from latency alone. Text prefix caching is disabled in this profile.
+
+On W8A8 EXP with 2,048 blocks and MTP-3, a cold 224-pixel red square, the same image again, a blue square and a 1540-pixel red square each added one processor query. Hit increments were `0, 1, 0, 0`. All four visible answers were correct. With the probe's text, the small and large prompts used 98 and 3,106 tokens. A separate mixed test returned correct text and image responses concurrently.
 
 Known limitations of the vision path:
 
-- The vision path is experimental on this branch: the vision tower, projector, processor token layout, cache metadata and mixed text/image embedding scatter are covered by CPU unit tests, while the end-to-end image accuracy/latency check must be run on the target stack.
+- In a synthetic red-square check, the 224 × 224 image used 95 total prompt tokens and completed in 1.476 s, then 0.901 s on repeat. The 1540 × 1540 image used 3,105 total tokens (3,025 features, 55 separators and 25 other tokens) and completed in 1.609 s. Concurrent text and image requests returned the expected answers in 2.222 and 2.644 s. These are individual smoke tests, not a vision accuracy or throughput benchmark. Leave enough budget for reasoning; 64 tokens can expire before a visible answer.
 - Only one vision tower layout is supported: Pixtral patch 14, hidden 2048, 30 layers, 16 heads, spatial merge 2, `patch_merge` projector, `adapter_bias=false`. Other configs are rejected at startup.
 - No video/audio, no prefix caching, no encoder CUDA graphs (`cudagraph_mm_encoder` remains off), and no data/pipeline/context parallelism or multi-node deployment.
-- The W8A8 conversion quantizes the text backbone only; vision and projector weights remain BF16. MTP-3 with images is not validated separately; use `--no-mtp` for a vision-only baseline if needed.
+- W8A8 conversion quantizes the text backbone only; vision and projector weights remain BF16. The image smoke test used MTP-3, not an isolated comparison of MTP on versus off.
+
+### 6.2 Hybrid Prefix Caching (Opt-In)
+
+Use an isolated text replica with BF16 KV. The hybrid manager must find both the sparse-MQA K/V and indexer K blocks and a GDP checkpoint at the same committed boundary. The GDP checkpoint carries the convolution history and FP32 recurrent state. The suffix runs in separate working slots; speculative rollback slots are not shared. Only aligned prefill checkpoints can be reused, not every possible 128-token block. A different suffix, eviction, changing the salt or a restart can reduce hits.
+
+For a matched control, start the **uncached** replica without forcing AIV, then run the uncached check below. Drain and stop it before starting the cached profile. Use the same weights and scheduling options on both. The launcher automatically removes `HCCL_OP_EXPANSION_MODE` from the cache-enabled server child's environment only. The normal uncached deployment retains the setting from the shell.
+
+```bash
+env -u HCCL_OP_EXPANSION_MODE python examples/supervise_mistral5.py --state-dir "$STATE_DIR" \
+  start "$CONVERTED_MODEL_PATH" --seqs 32 --blocks 4096 --long-prefill-tokens 2048 --prefill-interval 8
+python examples/serve_mistral5.py --state-dir "$STATE_DIR" wait --timeout 1800
+python benchmarks/check_mistral5_prefix.py --api-key-file "$STATE_DIR/api.key" --uncached --long --strict
+```
+
+```bash
+python examples/supervise_mistral5.py --state-dir "$STATE_DIR" \
+  start "$CONVERTED_MODEL_PATH" --prefix-caching \
+  --seqs 32 --blocks 4096 --long-prefill-tokens 2048 --prefill-interval 8
+python examples/serve_mistral5.py --state-dir "$STATE_DIR" wait --timeout 1800
+python benchmarks/check_mistral5_prefix.py --api-key-file "$STATE_DIR/api.key" --long --strict
+```
+
+Each case uses a fresh `cache_salt`, repeats the same input twice with that salt and forces another cold request with a different salt. The probe checks the actual prompt IDs and hit deltas. It checks the first answer line and reports token and finish-reason differences separately; `--strict` fails on either difference. It computes partition KL only while the histories match, including the first differing decision. The reference case also changes the requested answer after the shared prefix. The reported `seconds` includes the entire non-streamed response with log probabilities; use the streaming benchmark for time to first token (TTFT).
+
+In the matched TP8 runs without forced AIV, `--long` plus four rounds of the short suite yielded 116/116 correct first lines, 5/5 changed-suffix answers and 17/17 API checks **per profile**. Within each profile, all 87 replay comparisons matched token IDs and finish reasons, with zero measured partition KL. With AIV forced in earlier trials, some continuations differed even with caching off. The control does not establish the cause or guarantee bitwise identity across workloads and batch shapes.
+
+With the compact allocator and the cache-enabled launcher, an isolated 130,020-token probe recorded `0, 129920, 129920, 0` hits. A separate streamed needle at the start of the prompt took 14.461 s to first token cold and 0.266 s on replay. Second turns reused 2,816 tokens out of 2,866 in chat and 2,949 in a simulated tool exchange. Both answered correctly; no generated tool was executed. These are synthetic repeated inputs, not typical traffic hit rates or a general speedup.
+
+Keep the default profile for ordinary service. Do not share one cache across trust boundaries: the salt is an input to caching, not authentication. To roll back, drain the supervisor, remove `--prefix-caching`, restore the baseline communication settings, and repeat the readiness and API checks.
 
 ## 7 Accuracy Evaluation
 
@@ -392,7 +447,7 @@ python benchmarks/eval_mistral5_w8a8.py capture "$STATE_DIR/bf16.json" \
 Stop new admissions and wait for the running and waiting gauges to reach zero. Stop the BF16 server, start the converted checkpoint, wait for readiness, and capture it to a new path:
 
 ```bash
-python examples/serve_mistral5.py --state-dir "$STATE_DIR" stop
+python examples/serve_mistral5.py --state-dir "$STATE_DIR" stop --if-idle --expect-pid "${SERVER_PID:?set the verified server PID}"
 python examples/serve_mistral5.py --state-dir "$STATE_DIR" \
   start "$CONVERTED_MODEL_PATH" \
   --seqs 32 --blocks 4096 --long-prefill-tokens 2048 --prefill-interval 8
@@ -425,9 +480,9 @@ Measured results on the validated 910C TP8 stack, all captured with the configur
 | W8A8 ALL | experts, shared, dense, and attention | 15.28928 | 1276/1319 | 97.15% | 0.002390 |
 | Grouped fallback | ALL without decoder blocks 38 and 39 | 15.25343 | 1273/1319 | 97.53% | 0.002145 |
 
-Top-1 agreement and KL in the last four rows are computed against the matched original-weight re-run on the same prompt token IDs. The KL value is a partition KL lower bound using shared top-k tokens plus one merged tail bin, not full-vocabulary KL; it is reported as `mean_partition_kl_lower_bound_nats` by the script.
+The second row compares two original-weight captures. The last three rows use the matched original-weight re-run as the reference on the same prompt token IDs. The KL value is a partition KL lower bound using shared top-k tokens plus one merged tail bin, not full-vocabulary KL; it is reported as `mean_partition_kl_lower_bound_nats` by the script.
 
-Read the table with two limits in mind. The original weights were captured twice with the same code and data, and the two captures differ by 0.18% in perplexity and 0.0011 nats in the KL proxy, so the same-weight variation is not negligible next to the quantization gap. The GSM8K spread across the five rows, 1268 to 1276 of 1319, is inside one standard error of about 0.5 percentage points, so it does not separate the profiles; do not read a higher GSM8K score as a more accurate checkpoint. The grouped fallback shows that leaving the two worst dense blocks in BF16 lowers perplexity and raises agreement against ALL, at the cost of four matrices that are no longer quantized.
+The two original-weight captures differ by 0.18% in perplexity and 0.0011 nats in the KL proxy. The scores span eight GSM8K questions (0.61 percentage points). These single runs do not establish a statistically significant ranking. The grouped fallback had slightly lower perplexity and higher agreement than ALL in this run, at the cost of four matrices that were no longer quantized.
 
 ## 8 Performance Evaluation
 
@@ -521,7 +576,16 @@ The refusals are the queue limit doing its job, not a crash: every accepted requ
 
 ### 8.6 Closed-loop soak
 
-Each phase drains before the next one starts, and the phase counters are checked for aborts, errors, preemptions and refusals.
+Each phase drains before the next starts. For a timed test, replace `--rounds` with `--duration` in seconds. Each client starts the next request after the previous one finishes until the shared deadline; outstanding responses then drain. Warmup is excluded. Use an isolated replica and compare counters before and after every level. Reject PID changes, missed health checks, incorrect answers, errors, aborts, preemptions and refusals.
+
+```bash
+python benchmarks/benchmark_mistral5_serving.py --api-key-file "$STATE_DIR/api.key" \
+  --workload chat --concurrency 8 --max-tokens 256 --duration 3000
+python benchmarks/benchmark_mistral5_serving.py --api-key-file "$STATE_DIR/api.key" \
+  --workload fixed --concurrency 16 --max-tokens 256 --duration 1800
+python benchmarks/benchmark_mistral5_serving.py --api-key-file "$STATE_DIR/api.key" \
+  --workload fixed --concurrency 32 --max-tokens 256 --duration 2400
+```
 
 **Original weights, short soak**
 
@@ -549,9 +613,11 @@ Each phase drains before the next one starts, and the phase counters are checked
 | fixed x16 | 960 | 320.4 | 3.00 | 767 | 0.79 | yes | 0 |
 | fixed x32 | 1280 | 239.3 | 5.35 | 1369 | 0.80 | yes | 0 |
 
-After the endurance the replica reported 6,141 stop and 4,804 length finishes, zero aborts, zero errors, zero preemptions and 16 admission refusals, all of them from the deliberate overload run, with 1,190,901 generated tokens. These runs are tens of minutes, not a 24-hour stability claim.
+The 16 admission refusals in that replica's lifetime counters were from a separate, deliberate overload run. A subsequent supervised run completed 30,400 requests in 5,668 measured seconds (94 minutes 28 seconds), not two hours. All three stages drained with no incorrect answers, errors, aborts, preemptions or refusals. Fixed 32-client output averaged 1,129 tokens/s at 256 tokens per request. This is not a 24-hour stability claim.
 
 ### 8.7 Memory
+
+These historical capacity sweeps predate the private-plane allocation fix in [Section 11.2](#112-one-million-token-memory-account). HBM is device-wide, not just cache memory. The monitoring command exposed two of the eight dies.
 
 | Profile | Weight memory per die | HBM after startup (MB) | HBM after the capacity sweep (MB) |
 | --- | --- | --- | --- |
@@ -612,45 +678,38 @@ A tile is 128 consecutive values, so K and V each have two independent scales. T
 
 The scale view is a zero-copy FP32 reinterpretation of each row tail: with a contiguous main plane of shape `[blocks, kernel_block_size, 1, 528]`, its scale view has shape `[blocks, kernel_block_size, 1, 4]` and strides `(kernel_block_size * 132, 132, 132, 1)` in FP32 elements. The main plane must be contiguous along the last dimension and 4-byte aligned; the backend rejects other views instead of silently copying. The two cache components remain contiguous planes in this order: main plane first, then the indexer plane.
 
-The indexer key is deliberately **not** quantized. It stays a contiguous BF16 `[blocks, kernel_block_size, 1, 128]` plane, so the lightning indexer's top-k selection runs on exactly the same BF16 inputs as the baseline. Only the main K/V used by sparse attention is int8. The MTP draft is a plain dense MQA layer and is also kept in BF16 even when `--kv-cache-dtype int8` is set; the GDP blocks keep their BF16 convolution history and FP32 recurrent state. This makes the C8 change narrower than W8A8 weight quantization and leaves the indexer, draft and GDP numerics untouched.
+The indexer key is deliberately **not** quantized. It stays a contiguous BF16 `[blocks, kernel_block_size, 1, 128]` plane. The MTP draft uses dense MQA and BF16 KV. GDP keeps BF16 convolution history and FP32 recurrent state. Their storage types are unchanged, but earlier attention outputs can change later inputs, index selection and generated tokens.
 
-The per-token cache accounting changes from `(256 + 256 + 128) * 2 = 1280` bytes to `528 + 128 * 2 = 784` bytes, a **38.75% reduction for the DSA rows** (the main KV payload itself drops by 48.4%, but the BF16 indexer row and the four FP32 scales are not reduced). For one 4096-block plan this saves about 1.94 GiB per die out of the reported 24.92 GiB planned KV cache, because only the eight DSA planes shrink.
+Each DSA row shrinks from `(256 + 256 + 128) * 2 = 1280` bytes to `528 + 128 * 2 = 784` bytes, a **38.75% reduction before padding**. The main plane, including scales, shrinks by 48.4%. Neither ratio is the reduction in allocated KV memory.
 
 ### 11.2 One-million-token memory account
 
-The 1,048,576-token limit in the model configuration has not been hardware-validated. The following is a planning estimate from the measured 131,072-context configuration (`--num-gpu-blocks-override 4096`, planner reports 516,222 usable tokens and 24.92 GiB per-die KV cache). At 128 tokens per block, one million tokens need at least 8,192 logical blocks. The observed planner overhead (516,222 / 524,288 usable tokens per 4096-block override, about 1.5%) means the override should be about **8,320 blocks** (8,192 minimum plus headroom).
+The launcher caps each request at **131,072 tokens including output**. The checkpoint's 1,048,576 positions are not a validated serving limit. In particular, `Available KV cache memory` (about 24.8 GiB per rank in earlier EXP runs) is a **budget before the override**, not the allocation at 4,096 blocks.
 
-At 4096 blocks the eight DSA planes account for `4096 * 128 * 8 * 1280 = 5.0 GiB` (4.92 GiB for the 516,222 planned tokens). The other **about 19.9 GiB** of the 24.92 GiB plan is per-block GDP convolution/recurrent state and other non-DSA cache, which scales with the block count, not with the DSA token width. At 1M (about 8,320 blocks) that non-DSA part becomes roughly **40.5 GiB**. Therefore:
+With TP8, MTP-3 and prefix caching off, eight DSA layers and one BF16 draft use a single attention group. Each of four GDP groups contains eight state layers. The largest group determines the shared backing size. A raw GDP state uses 123,648 bytes per rank. The DSA pages have 128 tokens each: 163,840 bytes for BF16 or 100,352 bytes for C8 before padding. The draft needs 131,072 bytes, so the common attention page is 160 KiB or 128 KiB respectively.
 
-| Per-die item at ~8,320 blocks | BF16 KV (GiB) | INT8 C8 main KV (GiB) |
-| --- | --- | --- |
-| Eight DSA planes | 10.16 | 6.22 |
-| GDP convolution/recurrent state and other per-block cache | 40.46 | 40.46 |
-| **Planned KV total** | **50.62** | **46.68** |
-| W8A8 EXP weights | 13.36 | 13.36 |
-| Activation and decode graph | ~1.85 | ~1.85 |
-| **Total per die** | **~65.8** | **~61.9** |
+Contiguous DSA and draft planes cannot overlay whole-page GDP state. Their independent buffers start at byte zero and need only their own span, not another entire pool each. Both the planner and the worker now count `9 shared + 8 DSA + 1 draft = 18` padded pages per block. This is 2,949,120 bytes per rank for BF16 and 2,359,296 for C8. The old allocation reserved 27 pages even though the planner charged only 9.
 
-Read this table as an estimate, not a measurement: the 40.46 GiB GDP term is inferred from the reported total minus the eight DSA planes, and the planner may pad or reserve additional memory. The conclusion is nonetheless clear. C8 alone is **necessary but not sufficient** for 1M on the current 8-die TP8 node:
+| KV only, per TP8 rank | BF16 KV (GiB) | C8 main KV (GiB) |
+| --- | ---: | ---: |
+| 4,096 blocks, before compact allocation | 16.875 | 13.500 |
+| 4,096 blocks, compact allocation | 11.250 | 9.000 |
+| 8,209 blocks, projected minimum for one 1M request | 22.547 | 18.037 |
+| 8,320 blocks, projection with 111 extra blocks | 22.852 | 18.281 |
 
-- The original-weight checkpoint (23.79 GiB weights) cannot fit even on a fully free 64 GiB die at 1M; use W8A8 EXP (13.36 GiB).
-- With W8A8 EXP and C8, the estimated total is about 61.9 GiB per die. A clean 64 GiB die leaves only about 2 GiB of headroom, which is not enough to treat as a safe deployment margin.
-- One die on the current shared node already has another process using about 10 GiB, leaving roughly 54 GiB. That die cannot start the 1M configuration at all.
-- The dominant 1M cost is the per-block GDP state (about 40.5 GiB), not the DSA KV rows. Quantizing the DSA main KV with C8 removes about 3.94 GiB; also quantizing the indexer key would remove only another 1.0 GiB, so indexer C8 is not a solution by itself.
+At 1M, a single request would need `8192 + 4 * (1 + 3) = 8208` usable blocks: one block per 128 attention tokens and four state slots per GDP group. Reserve another block for the permanent null block. **8,209 is a theoretical minimum**, not a safe deployment setting. At 128K the corresponding planner estimate `floor(4096 * 131072 / (1024 + 16)) = 516222` is aggregate capacity, not a constant overhead ratio to extrapolate.
 
-Recommended paths to a reliable 1M service, in order of expected engineering cost:
-
-1. **Reduce per-block GDP state**: the 8,320-block plan allocates a state slot per block although only `--max-num-seqs` requests are active. Allocating GDP state per active request, or offloading/compressing it, is the only change that removes tens of GiB.
-2. **Use a larger or dedicated memory budget**: for an 8-die node, a clean 64 GiB per die with W8A8 EXP and C8 is borderline; a node with more free HBM or a validated wider parallel configuration is needed for margin. Within this implementation, TP8 is the maximum supported configuration (TP must divide both 16 attention heads and 24 GDP heads; DP/PP/EP are rejected by `Mistral5NanoConfig`). More dies in the same TP group would only help if the DSA KV and GDP state are actually sharded; the single MQA KV head is replicated across TP ranks today.
-3. **Further quantization/offload** (indexer C8, GDP state quantization, host offload) as a research follow-up; none is implemented or validated here.
+The compact 1M cache could fit the observed EXP budget on paper, with more room under C8. The budget must be re-profiled at the actual context length. This table excludes weights, workspaces, graphs, allocator overhead and other processes. It does not show that the CANN indexer and attention kernels work at 1M or that long-range retrieval is accurate. Keep the launcher and queue limits unchanged pending isolated tests at 256K, 512K and then 1M.
 
 ### 11.3 Prefill latency extrapolation
 
-The measured single-request prefill of 130,020 tokens is 14.2-14.6 s on this TP8 stack. Scaling by tokens linearly (8.06x for 1,048,576 tokens) gives an optimistic **about 115-118 s** per 1M prefill. That is a lower bound: the lightning indexer must score candidate keys for every query, so if its work remains dense in the sequence length the prefill cost grows quadratically, and 130k-to-1M is 65x, or roughly **15-16 minutes**. GDP, MoE and the top-k sparse attention itself are linear in the token count, so the indexer is the component to measure first. With `--max-num-batched-tokens 8192`, a 1M request is also split into about 128 prefill chunks; chunking and the growing prefix should be measured at 256k and 512k before extrapolating further. None of these 1M numbers are measured results.
+The measured TTFT of 14.2–14.6 s for 130,020 tokens would scale to about 115–118 s at 1M under a purely linear model, or 15–16 minutes under a purely quadratic one. These are illustrations, not bounds or measurements. The indexer scores a growing pool of candidate keys. A lone request could use the whole 8,192-token step budget (128 full chunks). If other requests remain eligible throughout, the 2,048-token cap would require at least 512 chunks. Measure indexer time, peak memory and tail latency before changing the limit.
 
 ### 11.4 Precision risk and verification plan
 
-Only the DSA main K/V is quantized. The indexer key, MTP draft, GDP state and all weights stay in their existing precision, so top-k selection and recurrent state remain bit-identical to the baseline path for the same inputs. The main risk is sparse-attention output error from per-128-tile symmetric int8 rounding: every tile has max error up to half an int8 step, and an outlier in a 128-value tile can reduce the resolution of the other 127 values. The dynamic per-token, per-tile FP32 scale absorbs most outliers, but long-context needle retrieval is the most sensitive test because a distant, low-magnitude value can be rounded away and the attention softmax can still amplify it. Use the existing `benchmarks/benchmark_mistral5_serving.py --workload needle` harness at 130k first (start, middle and end), then at 256k, 512k and finally 1M if memory allows. Compare C8 against the same W8A8 EXP BF16-KV capture with `benchmarks/eval_mistral5_w8a8.py` (perplexity, GSM8K, top-1 agreement and the partition-KL proxy): require the same needle answer at all positions and keep the existing gates (for example `--max-ppl-increase 0.02 --max-gsm8k-drop-pp 1 --min-top1 0.90`). Also log the first mismatch and check low-magnitude/zero tiles explicitly; all-zero tiles clamp their scale to `1e-12` and dequantize to exactly zero. Stop and revert to BF16 KV if retrieval fails or the KL gap approaches the W8A8 ALL gap.
+Before compact allocation, an EXP comparison over 61 documents and 5,338 scored tokens measured perplexity 15.27306 with BF16 KV and 15.31686 with C8 (+0.287%). Top-1 agreement was 97.60% and the mean top-20 partition KL lower bound was 0.001561 nats. GSM8K was 1,268/1,319 versus 1,273/1,319. The five-question difference is not evidence of an accuracy improvement.
+
+Use `--kv-int8` on the text profile, not with `--prefix-caching`. Check all three needle positions, exact context length and API behavior after changing the layout. A large outlier in one tile reduces resolution for its neighbors. Re-run the comparison from Section 7 on representative data before adopting C8. Drain and restart without `--kv-int8` to return to BF16 KV.
 
 ## 12 Declaration
 

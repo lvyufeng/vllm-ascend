@@ -18,7 +18,7 @@
 
 ### Generative Models
 
-For experimental text generation on A3 with TP8, see [Mistral 5 Nano (NemoChonk)](../../tutorials/models/Mistral5.md). This development branch configuration is not a production support commitment.
+For experimental text generation and opt-in image input on A3 with TP8, see [Mistral 5 Nano (NemoChonk)](../../tutorials/models/Mistral5.md). The tutorial also covers separate text profiles for hybrid prefix caching and INT8 KV. This development branch configuration is not a production support commitment.
 
 #### Core Supported Models
 
