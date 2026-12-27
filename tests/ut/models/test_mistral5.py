@@ -166,6 +166,52 @@ class TestMistral5Nano(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "FULL_DECODE_ONLY"):
                 Mistral5NanoConfig.verify_and_update_config(config)
 
+    def test_prefix_caching_keeps_cache_dtypes_and_aligns_mamba_blocks(self):
+        def make_config(speculative_config=None, **cache_kwargs):
+            return SimpleNamespace(
+                model_config=SimpleNamespace(enforce_eager=True),
+                compilation_config=CompilationConfig(),
+                cache_config=CacheConfig(**cache_kwargs),
+                parallel_config=ParallelConfig(tensor_parallel_size=4, distributed_executor_backend="mp"),
+                speculative_config=speculative_config,
+            )
+
+        disabled = make_config(enable_prefix_caching=False, block_size=128)
+        Mistral5NanoConfig.verify_and_update_config(disabled)
+        self.assertIsNone(disabled.cache_config.mamba_block_size)
+        self.assertEqual(disabled.cache_config.mamba_ssm_cache_dtype, "float32")
+
+        enabled = make_config(enable_prefix_caching=True, block_size=128)
+        Mistral5NanoConfig.verify_and_update_config(enabled)
+        self.assertEqual(enabled.cache_config.mamba_block_size, 128)
+        self.assertEqual(enabled.cache_config.mamba_ssm_cache_dtype, "float32")
+
+        for vision, dtype in ((True, "auto"), (False, "int8")):
+            unsupported = make_config(enable_prefix_caching=True)
+            # The Ascend platform registers int8 at startup, outside this unit test.
+            unsupported.cache_config.cache_dtype = dtype
+            unsupported.model_config.multimodal_config = SimpleNamespace(language_model_only=not vision)
+            with (
+                self.subTest(vision=vision, dtype=dtype),
+                self.assertRaisesRegex(ValueError, "text-only mode with BF16 KV"),
+            ):
+                Mistral5NanoConfig.verify_and_update_config(unsupported)
+
+        explicit = make_config(enable_prefix_caching=True, block_size=128, mamba_block_size=256)
+        Mistral5NanoConfig.verify_and_update_config(explicit)
+        # The platform hybrid alignment rewrites mamba_block_size to the final
+        # attention block size when prefix caching is enabled.
+        self.assertEqual(explicit.cache_config.mamba_block_size, 256)
+
+        mtp = SimpleNamespace(
+            method="mtp",
+            num_speculative_tokens=3,
+            draft_model_config=SimpleNamespace(architectures=["Mistral5MTP"]),
+        )
+        with_mtp = make_config(speculative_config=mtp, enable_prefix_caching=True, block_size=128)
+        Mistral5NanoConfig.verify_and_update_config(with_mtp)
+        self.assertEqual(with_mtp.cache_config.mamba_block_size, 128)
+
     def test_prefill_chunks_follow_householder_steps_per_request(self):
         builder = object.__new__(NanoGDPMetadataBuilder)
         text = SimpleNamespace(linear_num_householder=3, linear_num_value_heads=24)

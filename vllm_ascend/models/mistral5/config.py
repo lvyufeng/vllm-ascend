@@ -93,8 +93,15 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
             )
             if str(method).lower() != "mtp" or "Mistral5MTP" not in archs:
                 raise ValueError("Nano only supports --speculative-config method=mtp with a Mistral5MTP draft")
+        # The scheduler must checkpoint GDP at the same committed boundaries
+        # as the DSA KV and indexer planes. The shared hybrid hook resolves
+        # the final page size; speculative state remains in separate slots.
         if cache.enable_prefix_caching:
-            raise ValueError("Nano requires --no-enable-prefix-caching")
+            mm = getattr(vllm_config.model_config, "multimodal_config", None)
+            if cache.cache_dtype == "int8" or (mm is not None and not mm.language_model_only):
+                raise ValueError("Nano prefix caching requires text-only mode with BF16 KV")
+            if cache.mamba_block_size is None:
+                cache.mamba_block_size = cache.block_size
         if (
             cache.cache_dtype not in ("auto", "bfloat16", "int8")
             or cache.mamba_cache_dtype not in ("auto", "bfloat16")

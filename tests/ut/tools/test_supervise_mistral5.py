@@ -336,6 +336,9 @@ class TestSupervisor(unittest.TestCase):
                 long_prefill_tokens=2048,
                 prefill_interval=8,
                 mtp=True,
+                kv_int8=False,
+                vision=False,
+                prefix_caching=False,
             )
             namespace = supervise.serve_namespace(args)
             self.assertEqual(
@@ -349,6 +352,9 @@ class TestSupervisor(unittest.TestCase):
                     "long_prefill_tokens": 2048,
                     "prefill_interval": 8,
                     "mtp": True,
+                    "kv_int8": False,
+                    "vision": False,
+                    "prefix_caching": False,
                 },
             )
             with patch.object(supervise.serve.shutil, "which", return_value="/env/bin/vllm"):
@@ -358,6 +364,16 @@ class TestSupervisor(unittest.TestCase):
             self.assertEqual(command[command.index("--long-prefill-token-threshold") + 1], "2048")
             self.assertEqual(command[command.index("--prefill-schedule-interval") + 1], "8")
             self.assertEqual(command[command.index("--host") + 1], "127.0.0.1")
+
+    def test_detached_start_preserves_server_profile(self):
+        parser = supervise.build_parser()
+        root = Path("/tmp/nano")
+        for flag in ("--vision", "--kv-int8", "--prefix-caching", "--no-mtp"):
+            with self.subTest(flag=flag):
+                start = parser.parse_args(["--state-dir", str(root), "start", "/models/nano", flag])
+                run = parser.parse_args(supervise._run_command(start, root)[2:])
+                self.assertEqual(run.action, "run")
+                self.assertEqual(supervise.serve_namespace(run), supervise.serve_namespace(start))
 
     def test_second_supervisor_is_refused(self):
         with _state_dir() as directory:
@@ -396,18 +412,46 @@ class TestSupervisor(unittest.TestCase):
         with _state_dir() as directory:
             root = Path(directory)
             fake_proc = SimpleNamespace(pid=os.getpid())
+            (root / "supervisor.json").write_text(json.dumps({"pid": 99}))
             (root / "server.json").write_text(json.dumps({"pid": 100, "port": 8000}))
             with (
                 patch.object(supervise, "owned_supervisor", return_value=fake_proc),
                 patch.object(supervise.serve, "owned_process", return_value=SimpleNamespace(pid=100)),
             ):
-                with self.assertRaises(supervise.SupervisorError):
+                with self.assertRaisesRegex(supervise.SupervisorError, "Different server PID"):
                     supervise.stop_supervisor(root, expect_pid=101)
                 with (
                     patch.object(supervise.serve, "snapshot", return_value={"idle": False}),
-                    self.assertRaises(supervise.SupervisorError),
+                    self.assertRaisesRegex(supervise.SupervisorError, "Server is busy"),
                 ):
                     supervise.stop_supervisor(root, if_idle=True)
+
+    def test_supervisor_exit_does_not_imply_successful_drain(self):
+        with _state_dir() as directory:
+            root = Path(directory)
+            parent = FakeProc(99)
+            server = FakeProc(100)
+            worker = FakeProc(101)
+            (root / "server.json").write_text(json.dumps({"pid": 100}))
+            (root / "supervisor.json").write_text(json.dumps({"pid": 99, "descendants": [worker.identity()]}))
+            for live_server, live_worker, error in (
+                (server, None, "Server still running"),
+                (None, worker, "worker still running"),
+                (None, None, None),
+            ):
+                with (
+                    self.subTest(error=error),
+                    patch.object(supervise, "owned_supervisor", return_value=parent),
+                    patch.object(supervise.serve, "owned_process", side_effect=[server, live_server]),
+                    patch.object(supervise.serve, "snapshot", return_value={"idle": True}),
+                    patch.object(supervise.psutil, "wait_procs", return_value=([parent], [])),
+                    patch.object(supervise, "_descendant_process", return_value=(live_worker, "ok")),
+                ):
+                    if error:
+                        with self.assertRaisesRegex(supervise.SupervisorError, error):
+                            supervise.stop_supervisor(root, expect_pid=100, if_idle=True)
+                    else:
+                        self.assertEqual(supervise.stop_supervisor(root, expect_pid=100, if_idle=True), 0)
 
     def test_unrelated_pid_is_never_managed(self):
         record = {"pid": os.getpid(), "created": 0.0, "cmdline": ["/usr/bin/python3", "other.py"]}

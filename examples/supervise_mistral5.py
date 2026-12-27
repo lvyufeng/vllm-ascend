@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Supervise one loopback-only Nano text server and restart it after crashes.
+"""Supervise one loopback-only Nano server and restart it after crashes.
 
 Activate the vLLM/CANN environment first. Example:
     python examples/supervise_mistral5.py --state-dir ~/nano start /models/nano
@@ -204,6 +204,9 @@ def serve_namespace(args) -> argparse.Namespace:
         long_prefill_tokens=args.long_prefill_tokens,
         prefill_interval=args.prefill_interval,
         mtp=args.mtp,
+        kv_int8=args.kv_int8,
+        vision=args.vision,
+        prefix_caching=args.prefix_caching,
     )
 
 
@@ -601,29 +604,6 @@ class Supervisor:
             self._release()
 
 
-def _add_serve_options(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("model", type=Path)
-    parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--seqs", type=int, choices=(16, 32, 64), default=16)
-    parser.add_argument("--blocks", type=int, choices=(2048, 4096), default=2048)
-    parser.add_argument("--batch-tokens", type=int, choices=(2048, 4096, 8192), default=8192)
-    parser.add_argument(
-        "--long-prefill-tokens",
-        type=int,
-        choices=(0, 512, 1024, 2048),
-        default=512,
-        help="Per-request prefill chunk cap when other requests are present (0 disables it)",
-    )
-    parser.add_argument(
-        "--prefill-interval",
-        type=int,
-        choices=(1, 4, 8, 16),
-        default=1,
-        help="Admit prefills every N engine steps while decoding (1 allows interleaving on every step)",
-    )
-    parser.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=True)
-
-
 def _add_supervisor_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--backoff-base", type=float, default=DEFAULT_BACKOFF_BASE)
     parser.add_argument("--backoff-max", type=float, default=DEFAULT_BACKOFF_MAX)
@@ -641,7 +621,7 @@ def build_parser() -> argparse.ArgumentParser:
     actions = parser.add_subparsers(dest="action", required=True)
     for name in ("run", "start"):
         action = actions.add_parser(name)
-        _add_serve_options(action)
+        serve.add_serve_options(action)
         _add_supervisor_options(action)
     actions.add_parser("status")
     stop = actions.add_parser("stop")
@@ -676,6 +656,9 @@ def _run_command(args, root: Path) -> list[str]:
         "--prefill-interval",
         str(args.prefill_interval),
         "--mtp" if args.mtp else "--no-mtp",
+        *(["--kv-int8"] if args.kv_int8 else []),
+        *(["--vision"] if args.vision else []),
+        *(["--prefix-caching"] if args.prefix_caching else []),
         "--backoff-base",
         str(args.backoff_base),
         "--backoff-max",
@@ -791,6 +774,19 @@ def stop_supervisor(
         remaining = [proc]
     if remaining:
         raise SupervisorError(f"Supervisor still running after {timeout:g}s; inspect supervisor.log")
+    # A detached supervisor is not our child, so its exit alone cannot tell
+    # us whether it drained the server or exited after a stop failure.
+    if server_record:
+        try:
+            live = serve.owned_process(server_record)
+        except Exception as error:
+            raise SupervisorError("Cannot verify the previous replica exited; inspect supervisor.log") from error
+        if live is not None:
+            raise SupervisorError("Server still running after supervisor exit; inspect supervisor.log")
+    for entry in record.get("descendants", []):
+        child, _ = _descendant_process(entry)
+        if child is not None and child.name().startswith("VLLM::"):
+            raise SupervisorError("Engine or worker still running after supervisor exit; inspect supervisor.log")
     return 0
 
 
@@ -803,6 +799,11 @@ def main() -> None:
     info = root.stat()
     if info.st_uid != os.getuid() or info.st_mode & 0o077:
         parser.error("Use a dedicated, owner-only state directory (mode 0700)")
+    if args.action in ("run", "start"):
+        try:
+            serve.serve_args(serve_namespace(args))
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
     if args.action == "run":
         supervisor = Supervisor(
             root,

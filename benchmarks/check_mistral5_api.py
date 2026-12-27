@@ -311,6 +311,18 @@ class Probe:
             self.run("disconnect", self.cancel)
 
 
+def read_key(path: Path) -> str:
+    """Read a private bearer credential without passing it through argv or the environment."""
+    info = path.lstat()
+    require(
+        stat.S_ISREG(info.st_mode) and not info.st_mode & 0o077 and info.st_uid == os.getuid(),
+        "Use a private API key file",
+    )
+    token = path.read_text().strip()
+    require(bool(token) and token.isascii() and token.isprintable() and " " not in token, "Invalid bearer token file")
+    return token
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--api-key-file", type=Path, required=True)
@@ -322,12 +334,10 @@ def main() -> int:
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("Invalid TCP port")
-    info = args.api_key_file.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
-        parser.error("Use a private API key file")
-    token = args.api_key_file.read_text().strip()
-    if not token or not token.isascii() or not token.isprintable() or " " in token:
-        parser.error("Invalid bearer token file")
+    try:
+        token = read_key(args.api_key_file)
+    except CheckError as error:
+        parser.error(str(error))
     with requests.Session() as session:
         session.trust_env = False
         probe = Probe(session, args.port)

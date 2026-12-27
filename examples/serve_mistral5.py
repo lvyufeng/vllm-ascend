@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Manage one loopback-only Nano text server in a private Linux directory.
+"""Manage one loopback-only Nano server in a private Linux directory.
 
 Activate the vLLM/CANN environment first. Example:
     python examples/serve_mistral5.py --state-dir ~/nano start /models/nano
@@ -42,6 +42,9 @@ IDLE_GAUGES = ("num_requests_running", "num_requests_waiting", "kv_cache_usage_p
 def serve_args(args) -> list[str]:
     if not 1 <= args.port <= 65535:
         raise ValueError("Expected a nonzero TCP port in the range 1..65535")
+    prefix_caching = getattr(args, "prefix_caching", False)
+    if prefix_caching and (getattr(args, "vision", False) or getattr(args, "kv_int8", False)):
+        raise ValueError("Nano prefix caching requires text-only mode with BF16 KV")
     model = args.model.resolve(strict=True)
     for name in ("params.json", "tekken.json", "consolidated.safetensors.index.json"):
         if not (model / name).is_file():
@@ -80,7 +83,8 @@ def serve_args(args) -> list[str]:
         "--prefill-schedule-interval", str(args.prefill_interval),
         "--max-num-queued-reqs", str(args.seqs * 2), "--max-num-queued-tokens", str(CONTEXT + 16384),
         "--override-generation-config", '{"max_new_tokens":8192}',
-        "--no-enable-prefix-caching", "--gpu-memory-utilization", "0.65",
+        "--enable-prefix-caching" if prefix_caching else "--no-enable-prefix-caching",
+        "--gpu-memory-utilization", "0.65",
         "--num-gpu-blocks-override", str(args.blocks), *speculative,
         "--compilation-config", json.dumps(graph, separators=(",", ":")),
         "--shutdown-timeout", str(DRAIN_SECONDS), "--enable-request-id-headers",
@@ -147,6 +151,11 @@ def start(args, state: Path, key: Path) -> dict:
     # The Python frontend redacts api_key in its startup summary. A secondary
     # Rust frontend would receive the parsed arguments on its command line.
     env = dict(os.environ, VLLM_USE_RUST_FRONTEND="0", VLLM_MAX_N_SEQUENCES="1", VLLM_MAX_COMPLETION_PROMPTS="1")
+    # On the validated TP8 stack the short, aligned suffix prefill showed
+    # divergent greedy replays under AIV, even on repeat misses. Use the tested
+    # default collective selection for this experimental profile only.
+    if "--enable-prefix-caching" in command:
+        env.pop("HCCL_OP_EXPANSION_MODE", None)
     for name in (
         "VLLM_API_KEY",
         "VLLM_DEBUG_LOG_API_SERVER_RESPONSE",
@@ -190,6 +199,10 @@ def expect_ok(response: requests.Response) -> None:
 def parse_metrics(text: str) -> dict[str, float]:
     """Select one TP replica. Do not export arbitrary labels, paths or config fields."""
     names = IDLE_GAUGES + (
+        "prefix_cache_queries_total",
+        "prefix_cache_hits_total",
+        "mm_cache_queries_total",
+        "mm_cache_hits_total",
         "num_preemptions_total",
         "prompt_tokens_total",
         "generation_tokens_total",
@@ -302,11 +315,8 @@ def stop(proc: psutil.Process) -> None:
     print(f"Stopped PID {proc.pid}; checked {len(workers)} engine/worker processes")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--state-dir", type=Path, required=True)
-    actions = parser.add_subparsers(dest="action", required=True)
-    launch = actions.add_parser("start")
+def add_serve_options(launch: argparse.ArgumentParser) -> None:
+    """Keep foreground, detached and unsupervised launches on the same contract."""
     launch.add_argument("model", type=Path)
     launch.add_argument("--port", type=int, default=8000)
     launch.add_argument("--seqs", type=int, choices=(16, 32, 64), default=16)
@@ -328,6 +338,12 @@ def main() -> None:
     )
     launch.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=True)
     launch.add_argument(
+        "--prefix-caching",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Reuse aligned GDP state and DSA KV/indexer blocks (experimental; text with BF16 KV only)",
+    )
+    launch.add_argument(
         "--kv-int8",
         action="store_true",
         help="Store sparse MQA main KV as int8 C8 rows; indexer key and MTP draft stay BF16",
@@ -337,6 +353,13 @@ def main() -> None:
         action="store_true",
         help="Enable the Pixtral image tower (default: text-only launch)",
     )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state-dir", type=Path, required=True)
+    actions = parser.add_subparsers(dest="action", required=True)
+    add_serve_options(actions.add_parser("start"))
     for name in ("status", "check"):
         actions.add_parser(name)
     for name in ("metrics", "stop"):

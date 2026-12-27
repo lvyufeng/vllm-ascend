@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the Nano launcher without starting vLLM or requiring NPUs."""
 
+import argparse
 import importlib.util
 import json
 import os
@@ -39,7 +40,12 @@ class TestNanoService(unittest.TestCase):
             )
             key, state = root / "api.key", root / "server.json"
             with (
-                patch.dict(os.environ, VLLM_API_KEY="inherited", VLLM_DEBUG_LOG_API_SERVER_RESPONSE="True"),
+                patch.dict(
+                    os.environ,
+                    VLLM_API_KEY="inherited",
+                    VLLM_DEBUG_LOG_API_SERVER_RESPONSE="True",
+                    HCCL_OP_EXPANSION_MODE="AIV",
+                ),
                 patch.object(serve.shutil, "which", return_value="/env/bin/vllm"),
                 patch.object(serve.socket, "socket"),
                 patch.object(serve.subprocess, "Popen") as launch,
@@ -48,7 +54,12 @@ class TestNanoService(unittest.TestCase):
                 launch.return_value.pid = 1337
                 process.return_value.create_time.return_value = 1
                 serve.start(args, state, key)
-            cmd, env = launch.call_args.args[0], launch.call_args.kwargs["env"]
+                cmd, env = launch.call_args.args[0], launch.call_args.kwargs["env"]
+                self.assertEqual(env["HCCL_OP_EXPANSION_MODE"], "AIV")
+                args.prefix_caching = True
+                serve.start(args, state, key)
+                self.assertNotIn("HCCL_OP_EXPANSION_MODE", launch.call_args.kwargs["env"])
+                self.assertEqual(os.environ["HCCL_OP_EXPANSION_MODE"], "AIV")
             auth_file = Path(cmd[cmd.index("--config") + 1])
             for path in (key, auth_file):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
@@ -64,6 +75,26 @@ class TestNanoService(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--max-num-queued-reqs") + 1], "64")
             self.assertEqual(cmd[cmd.index("--prefill-schedule-interval") + 1], "8")
             self.assertEqual(json.loads(cmd[cmd.index("--speculative-config") + 1])["num_speculative_tokens"], 3)
+            self.assertIn("--no-enable-prefix-caching", cmd)
+            self.assertNotIn("--enable-prefix-caching", cmd)
+
+    def test_prefix_caching_is_an_explicit_text_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("params.json", "tekken.json", "consolidated.safetensors.index.json"):
+                (root / name).touch()
+            parser = argparse.ArgumentParser()
+            serve.add_serve_options(parser)
+            with patch.object(serve.shutil, "which", return_value="/env/bin/vllm"):
+                default = serve.serve_args(parser.parse_args([directory]))
+                enabled = serve.serve_args(parser.parse_args([directory, "--prefix-caching"]))
+                self.assertEqual(
+                    enabled,
+                    ["--enable-prefix-caching" if arg == "--no-enable-prefix-caching" else arg for arg in default],
+                )
+                for other in ("--vision", "--kv-int8"):
+                    with self.subTest(other=other), self.assertRaisesRegex(ValueError, "text-only mode with BF16 KV"):
+                        serve.serve_args(parser.parse_args([directory, "--prefix-caching", other]))
 
     def test_kv_int8_switch_is_explicit_and_default_off(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -150,11 +181,17 @@ class TestNanoService(unittest.TestCase):
             'vllm:num_requests_running{model_name="other"} 42\n'
             'vllm:num_requests_waiting{model_name="nemochonk-nano"} 0\n'
             'vllm:kv_cache_usage_perc{model_name="nemochonk-nano"} 0.25\n'
+            'vllm:prefix_cache_hits_total{model_name="nemochonk-nano"} 7936\n'
+            'vllm:prefix_cache_queries_total{model_name="nemochonk-nano"} 8011\n'
+            'vllm:mm_cache_queries_total{model_name="nemochonk-nano"} 3\n'
+            'vllm:mm_cache_hits_total{model_name="nemochonk-nano"} 1\n'
             'vllm:request_success_total{model_name="nemochonk-nano",finished_reason="error"} 2\n'
             'vllm:admission_rejections_total{model_name="nemochonk-nano",reason="max_num_queued_tokens"} 3\n'
         )
         values = serve.parse_metrics(running + other)
         self.assertEqual(values["num_requests_running"], 0)
+        self.assertEqual((values["prefix_cache_hits_total"], values["prefix_cache_queries_total"]), (7936, 8011))
+        self.assertEqual((values["mm_cache_hits_total"], values["mm_cache_queries_total"]), (1, 3))
         self.assertEqual(values["finished_error_total"], 2)
         self.assertEqual(values["rejected_max_num_queued_tokens_total"], 3)
         for bad in ("", running + running, running.replace("} 0", "} NaN"), running.replace("} 0", "} -1")):
