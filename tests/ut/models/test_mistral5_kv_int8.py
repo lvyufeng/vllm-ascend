@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from vllm.v1.core import kv_cache_planning
 from vllm.v1.core.kv_cache_planning import _get_kv_cache_groups_uniform_page_size, unify_kv_cache_spec_page_size
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, MambaSpec
@@ -50,8 +51,6 @@ class TestSparseMQAInt8Cache(unittest.TestCase):
             _cache_spec(head_size=128).get_packed_cache_layout(128)
 
     def test_customize_spec_maps_scheduler_int8_to_packed_layout(self):
-        from vllm.v1.kv_cache_interface import AttentionSpec
-
         base = AttentionSpec(
             block_size=128,
             num_kv_heads=1,
@@ -393,7 +392,8 @@ class TestSparseMQAInt8Cache(unittest.TestCase):
             with self.subTest(dtype=dtype):
                 self._check_split_allocation(dtype, page_bytes)
 
-    def _check_split_allocation(self, dtype, page_bytes):
+    @staticmethod
+    def _hybrid_layers(dtype, state_block_size):
         full = FullAttentionManager.config()
         layers = {f"dsa.{index}": KVCacheLayerConfig(full, _cache_spec(dtype=dtype)) for index in range(8)}
         layers["mtp"] = KVCacheLayerConfig(
@@ -401,27 +401,69 @@ class TestSparseMQAInt8Cache(unittest.TestCase):
             AttentionSpec(block_size=128, num_kv_heads=1, head_size=256, head_size_v=256, dtype=torch.bfloat16),
             is_draft=True,
         )
-        mamba = MambaSpec(shapes=((123648,),), dtypes=(torch.int8,), block_size=128)
+        mamba = MambaSpec(shapes=((123648,),), dtypes=(torch.int8,), block_size=state_block_size)
         for index in range(32):
-            layers[f"gdn.{index}"] = MambaManager.layer_config(mamba, enable_prefix_caching=False)
+            layers[f"gdn.{index}"] = MambaManager.layer_config(
+                mamba, enable_prefix_caching=False, num_speculative_blocks=3
+            )
+        return layers
 
-        unified = unify_kv_cache_spec_page_size(layers)
-        self.assertEqual({layer.spec.page_size_bytes for layer in unified.values()}, {page_bytes})
-        self.assertEqual({layer.spec.block_size for layer in unified.values()}, {128})
-        groups = _get_kv_cache_groups_uniform_page_size(unified)
-        self.assertEqual([len(group.layer_names) for group in groups], [9, 8, 8, 8, 8])
-        config = SimpleNamespace(
+    @staticmethod
+    def _hybrid_runtime(length):
+        return SimpleNamespace(
             model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(model_type="pixtral"), hf_text_config=SimpleNamespace(model_type="mistral5")
+                hf_config=SimpleNamespace(model_type="pixtral"),
+                hf_text_config=SimpleNamespace(model_type="mistral5"),
+                original_max_model_len=length,
+                max_model_len=length,
             ),
             cache_config=SimpleNamespace(
-                get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC, prefix_cache_retention_interval=0
+                get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+                prefix_cache_retention_interval=0,
+                kv_cache_layout=KVCacheLayout.LBNHC,
+                enable_extensible_kv_cache=False,
+                num_gpu_blocks_override=None,
+            ),
+            max_in_flight_tokens=8192,
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=8, decode_context_parallel_size=1, pipeline_parallel_size=1
             ),
             kv_transfer_config=None,
             additional_config={},
             speculative_config=None,
             attention_config=SimpleNamespace(hisparse_config=None),
         )
+
+    def test_admission_reserves_null_block_and_budgets_private_planes(self):
+        # Plan only, without allocating a 1M cache or claiming kernel support.
+        builder = AscendKVCacheConfigBuilder()
+        for dtype, page_bytes in ((torch.int8, 128 * 1024), (torch.bfloat16, 160 * 1024)):
+            for length in (131072, 1048576):
+                with (
+                    self.subTest(dtype=dtype, length=length),
+                    patch.object(kv_cache_planning, "get_kv_cache_config_builder", return_value=builder),
+                ):
+                    config = self._hybrid_runtime(length)
+                    layers = self._hybrid_layers(dtype, length)
+                    groups = _get_kv_cache_groups_uniform_page_size(unify_kv_cache_spec_page_size(layers))
+                    # Attention pages + four GDP groups with one live and three draft slots + null.
+                    required = length // 128 + 4 * (1 + 3) + 1
+                    per_block = 18 * page_bytes
+                    budgets = [required * per_block] * 8
+                    scheduler, workers = kv_cache_planning.plan_kv_cache(config, [layers] * 8, budgets, groups)
+                    self.assertEqual(scheduler.num_blocks, required)
+                    self.assertEqual([worker.num_blocks for worker in workers], [required] * 8)
+                    config.cache_config.num_gpu_blocks_override = required - 1
+                    with self.assertRaisesRegex(ValueError, "larger than the available KV cache"):
+                        kv_cache_planning.plan_kv_cache(config, [layers] * 8, budgets, groups)
+
+    def _check_split_allocation(self, dtype, page_bytes):
+        unified = unify_kv_cache_spec_page_size(self._hybrid_layers(dtype, 128))
+        self.assertEqual({layer.spec.page_size_bytes for layer in unified.values()}, {page_bytes})
+        self.assertEqual({layer.spec.block_size for layer in unified.values()}, {128})
+        groups = _get_kv_cache_groups_uniform_page_size(unified)
+        self.assertEqual([len(group.layer_names) for group in groups], [9, 8, 8, 8, 8])
+        config = self._hybrid_runtime(131072)
         builder = AscendKVCacheConfigBuilder()
         blocks = 3
         plan = builder.get_kv_cache_config_from_groups(config, groups, blocks)
