@@ -2,9 +2,9 @@
 
 ## 1 Introduction
 
-Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) is a sparse Mixture-of-Experts model with multimodal capability. This implementation and guide cover only its text path. Its text backbone combines gated delta-product (GDP) blocks with sparse MQA and indexer attention blocks, and includes native MTP-3 speculative decoding. The checkpoint stores routed experts as packed MXFP4 (E2M1 values with UE8M0 block scales), attention and dense weights in BF16, and some unquantized weights such as the router in FP32.
+Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) is a sparse Mixture-of-Experts model with multimodal capability. Its text backbone combines gated delta-product (GDP) blocks with sparse MQA and indexer attention blocks, and includes native MTP-3 speculative decoding. The text path is the validated baseline; this branch also implements the Pixtral vision tower, `patch_merge` projector, image processor wiring and an opt-in `--vision` launcher switch (CPU unit tests cover the vision path; run an end-to-end image check on your stack before relying on it). The checkpoint stores routed experts as packed MXFP4 (E2M1 values with UE8M0 block scales), attention and dense weights in BF16, and some unquantized weights such as the router in FP32.
 
-This guide covers single-node text-only deployment on 4 × Ascend 910C devices (A3, 8 dies total) with TP8, optional W8A8 conversion, loopback-only serving, functional verification, accuracy comparison, and performance evaluation. It does not cover vision input, prefix caching, or multi-node deployment. This is an experimental development-branch deployment: it is not part of a published vLLM Ascend release, no released image is claimed to contain it, and the configuration may change.
+This guide covers single-node deployment on 4 × Ascend 910C devices (A3, 8 dies total) with TP8, optional W8A8 conversion, loopback-only serving, functional verification, accuracy comparison, and performance evaluation. The text path is enabled by default; image input is enabled with the launcher's `--vision` switch. It does not cover video/audio input, prefix caching, or multi-node deployment. This is an experimental development-branch deployment: it is not part of a published vLLM Ascend release, no released image is claimed to contain it, and the configuration may change.
 
 Validated development stack:
 
@@ -36,7 +36,7 @@ The following features are the ones exercised by the commands in this guide. Oth
 | Decode-only ACL graph | Validated | `FULL_DECODE_ONLY` |
 | Context length | 131,072 tokens total per request | `--max-model-len 131072` |
 | Automatic prefix caching | Not used | keep `--no-enable-prefix-caching` |
-| Vision and multimodal input | Not supported in this implementation | keep `--language-model-only` |
+| Vision image input | Implemented; CPU unit-tested, end-to-end image check pending on this stack | add `--vision` to the launcher (removes `--language-model-only`) |
 | Data parallelism, pipeline parallelism, PD separation, multi-node | Not validated | use the single-node TP8 configuration |
 
 See the [Supported Models](../../user_guide/support_matrix/supported_models.md) and the [Feature Guide](../../user_guide/feature_guide/index.md) for the wider support matrix and feature configuration.
@@ -210,10 +210,13 @@ Key scheduling options:
 | `--prefill-interval` | 1 | 8 | Admit prefills every N engine steps while other requests decode. `1` interleaves on every step, which slows concurrent long requests. |
 | `--batch-tokens` | 8192 | 8192 | `--max-num-batched-tokens`. Lower it for lower per-step latency or raise it for prefill throughput, then re-measure. |
 | `--mtp` / `--no-mtp` | enabled | enabled | Enables `{"method": "mtp", "num_speculative_tokens": 3}`. Use `--no-mtp` only for baseline or troubleshooting runs. |
+| `--vision` | off | off (add it for images) | Removes `--language-model-only`, builds the Pixtral vision tower and switches the middleware to `NanoVisionRoutes` for base64 image requests. |
 
-The script also sets `--max-model-len 131072`, `--no-enable-prefix-caching`, `--dtype bfloat16`, `--language-model-only`, `--gpu-memory-utilization 0.65`, `--override-generation-config '{"max_new_tokens":8192}'`, and `FULL_DECODE_ONLY`. The context limit is the total prompt plus generated tokens. Prefix caching is deliberately disabled; do not add `--enable-prefix-caching` to this configuration.
+The script also sets `--max-model-len 131072`, `--no-enable-prefix-caching`, `--dtype bfloat16`, `--language-model-only`, `--gpu-memory-utilization 0.65`, `--override-generation-config '{"max_new_tokens":8192}'`, and `FULL_DECODE_ONLY`. With `--vision`, it omits `--language-model-only`; the rest of the command line is unchanged by default, so existing text deployments keep exactly the same argv. The context limit is the total prompt plus generated tokens. Prefix caching is deliberately disabled; do not add `--enable-prefix-caching` to this configuration.
 
-**Supported loopback interface.** Only `GET /health`, `GET /metrics`, `GET /v1/models`, `POST /v1/chat/completions`, and `POST /v1/completions` are allowed. POST requests must include `Content-Length`, use an uncompressed body of at most 2 MiB, send a single prompt, and use `n=1`. The API key protects `/v1`, not the local probes. Use a dedicated network namespace and an authenticated TLS gateway with per-user and token limits before any shared use. Do not forward the probes to clients.
+The vision tower adds about 1.65B BF16 parameters (roughly 0.41 GB per rank at TP8) plus image activations and encoder cache. If the vision launch approaches HBM limits, lower `--blocks` (for example to 2048), keep `--batch-tokens` at 8192, or try `--no-mtp` while validating. The W8A8 converter leaves vision/projector tensors in BF16 (`FLOAT` in `quant_model_description.json`).
+
+**Supported loopback interface.** Only `GET /health`, `GET /metrics`, `GET /v1/models`, `POST /v1/chat/completions`, and `POST /v1/completions` are allowed. POST requests must include `Content-Length`, use an uncompressed body of at most 2 MiB, send a single prompt, and use `n=1`. With `--vision`, the launcher selects `NanoVisionRoutes`, which raises the request-body limit to 64 MiB so that base64-encoded images fit; all other route and header checks are unchanged. The API key protects `/v1`, not the local probes. Use a dedicated network namespace and an authenticated TLS gateway with per-user and token limits before any shared use. Do not forward the probes to clients.
 
 **Credentials.** Keep `api.key` and the generated `auth.yaml` private (0600 in a 0700 directory). The launcher passes `--config` to the Python frontend and removes inherited key and debugging settings. Never print credentials, commit the state directory, pass `--api-key`, or export `VLLM_API_KEY`: some worker libraries log environment values. To rotate a key, drain and stop the server, replace `api.key` with a fresh owner-only token using a secret manager, then start again to regenerate `auth.yaml`. Verify authentication before resuming traffic.
 
@@ -269,6 +272,72 @@ stop 42
 ```bash
 python benchmarks/check_mistral5_api.py --api-key-file "$STATE_DIR/api.key" --guards --cancel
 ```
+
+### 6.1 Vision Input (Opt-In)
+
+Start the server with `--vision` added to `start`:
+
+```bash
+python examples/serve_mistral5.py --state-dir "$STATE_DIR" \
+  start "$MODEL_PATH" --vision \
+  --seqs 32 --blocks 4096 --long-prefill-tokens 2048 --prefill-interval 8
+```
+
+`--vision` is a launcher-only switch; the server's HTTP API is still OpenAI-compatible. Send one image in a chat message as an `image_url` (a data URI is the simplest loopback form):
+
+```python
+import base64
+import io
+import os
+from pathlib import Path
+
+import requests
+from PIL import Image
+
+key = (Path(os.environ["STATE_DIR"]) / "api.key").read_text().strip()
+image = Image.new("RGB", (224, 224), (255, 0, 0))
+buffer = io.BytesIO()
+image.save(buffer, format="PNG")
+data_uri = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+session = requests.Session()
+session.trust_env = False
+session.headers["Authorization"] = f"Bearer {key}"
+response = session.post(
+    "http://127.0.0.1:8000/v1/chat/completions",
+    json={
+        "model": "nemochonk-nano",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What color is this image? Reply with one word."},
+                {"type": "image_url", "image_url": {"url": data_uri}},
+            ],
+        }],
+        "temperature": 0,
+        "max_tokens": 64,
+    },
+    timeout=300,
+    allow_redirects=False,
+)
+response.raise_for_status()
+print(response.json()["choices"][0]["message"]["content"])
+```
+
+Image input constraints:
+
+- Only the `image` modality is supported (`image_url` with a data URI or a URL reachable by the server). Video and audio are rejected.
+- The processor resizes images up to 1540 × 1540 pixels and to multiples of 28 pixels (patch size 14 × spatial merge 2). The largest image produces a 55 × 55 = 3025-token vision grid, i.e. 3025 image embeddings and 3080 prompt tokens including row breaks/end markers. The smallest 28 × 28 image produces one embedding token. A 224 × 224 image produces 64 embeddings.
+- The prompt template must be the Mistral chat template (`--tokenizer-mode mistral`, already set by the launcher) so that image placeholder tokens (`10`), break tokens (`12`) and end tokens (`13`) match `tekken.json`.
+- Image tokens count toward the 131,072-token context and toward `--max-num-batched-tokens`. Vision mode also allows a 64 MiB request body for base64 payloads.
+- The encoder result is cached per image hash by vLLM's multimodal processor cache; repeated requests with the same image avoid re-running the tower. Prefix caching remains disabled as for the text path.
+
+Known limitations of the vision path:
+
+- The vision path is experimental on this branch: the vision tower, projector, processor token layout, cache metadata and mixed text/image embedding scatter are covered by CPU unit tests, while the end-to-end image accuracy/latency check must be run on the target stack.
+- Only one vision tower layout is supported: Pixtral patch 14, hidden 2048, 30 layers, 16 heads, spatial merge 2, `patch_merge` projector, `adapter_bias=false`. Other configs are rejected at startup.
+- No video/audio, no prefix caching, no encoder CUDA graphs (`cudagraph_mm_encoder` remains off), and no data/pipeline/context parallelism or multi-node deployment.
+- The W8A8 conversion quantizes the text backbone only; vision and projector weights remain BF16. MTP-3 with images is not validated separately; use `--no-mtp` for a vision-only baseline if needed.
 
 ## 7 Accuracy Evaluation
 

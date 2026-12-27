@@ -5,6 +5,9 @@ import torch
 from vllm.config import CompilationMode, CUDAGraphMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
+# 55 x 55 patches at spatial_merge_size 2 plus row-break and image-end tokens.
+_MIN_VISION_TOKENS = 55 * 55 + 55
+
 
 class Mistral5NanoConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -36,6 +39,12 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
                 raise ValueError("Ascend Mistral 5 Nano requires patch_merge projector")
             if getattr(vision_config, "adapter_bias", False):
                 raise ValueError("Ascend Mistral 5 Nano requires adapter_bias=false")
+            max_model_len = getattr(model_config, "max_model_len", None)
+            if max_model_len is not None and max_model_len < _MIN_VISION_TOKENS:
+                raise ValueError(
+                    "Mistral 5 Nano vision requires a --max-model-len of at least "
+                    f"{_MIN_VISION_TOKENS} tokens to fit one maximum-size image"
+                )
         if model_config.quantization not in (None, "ascend"):
             raise ValueError(
                 "Nano supports either no quantization (BF16 dequantized MXFP4) "

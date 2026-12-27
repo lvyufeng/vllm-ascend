@@ -65,6 +65,40 @@ class TestNanoService(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--prefill-schedule-interval") + 1], "8")
             self.assertEqual(json.loads(cmd[cmd.index("--speculative-config") + 1])["num_speculative_tokens"], 3)
 
+    def test_vision_launch_removes_language_model_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("params.json", "tekken.json", "consolidated.safetensors.index.json"):
+                (root / name).touch()
+            desc = root / "quant_model_description.json"
+            desc.write_text(json.dumps({"model_quant_type": "W8A8_DYNAMIC"}))
+            args = SimpleNamespace(
+                model=root,
+                port=8000,
+                seqs=16,
+                blocks=2048,
+                batch_tokens=8192,
+                long_prefill_tokens=512,
+                prefill_interval=8,
+                mtp=False,
+                vision=True,
+            )
+            with patch.object(serve.shutil, "which", return_value="/env/bin/vllm"):
+                cmd = serve.serve_args(args)
+            self.assertNotIn("--language-model-only", cmd)
+            self.assertEqual(
+                cmd[cmd.index("--middleware") + 1],
+                "vllm_ascend.models.mistral5.serving.NanoVisionRoutes",
+            )
+            args.vision = False
+            with patch.object(serve.shutil, "which", return_value="/env/bin/vllm"):
+                text_cmd = serve.serve_args(args)
+            self.assertIn("--language-model-only", text_cmd)
+            self.assertEqual(
+                text_cmd[text_cmd.index("--middleware") + 1],
+                "vllm_ascend.models.mistral5.serving.NanoTextRoutes",
+            )
+
     def test_unsafe_key_is_not_read(self):
         with tempfile.TemporaryDirectory() as directory:
             key = Path(directory) / "test-key"

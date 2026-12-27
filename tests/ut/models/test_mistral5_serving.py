@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import AsyncMock
 
-from vllm_ascend.models.mistral5.serving import NanoTextRoutes
+from vllm_ascend.models.mistral5.serving import NanoTextRoutes, NanoVisionRoutes
 
 
 class TestNanoTextRoutes(unittest.IsolatedAsyncioTestCase):
@@ -50,3 +50,22 @@ class TestNanoTextRoutes(unittest.IsolatedAsyncioTestCase):
         send.assert_awaited_once_with({"type": "websocket.close", "code": 1008})
         app.assert_not_awaited()
         receive.assert_not_awaited()
+
+    async def test_vision_route_allows_image_sized_body(self):
+        app, receive, send = AsyncMock(), AsyncMock(), AsyncMock()
+        middleware = NanoVisionRoutes(app)
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [(b"content-length", str(middleware.max_request_bytes).encode())],
+        }
+        await middleware(scope, receive, send)
+        app.assert_awaited_once_with(scope, receive, send)
+        receive.assert_not_awaited()
+        send.assert_not_awaited()
+        app.reset_mock()
+        scope["headers"] = [(b"content-length", str(middleware.max_request_bytes + 1).encode())]
+        await middleware(scope, receive, send)
+        self.assertEqual(send.await_args_list[0].args[0]["status"], 413)
+        app.assert_not_awaited()

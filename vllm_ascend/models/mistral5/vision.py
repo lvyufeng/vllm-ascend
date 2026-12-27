@@ -413,12 +413,13 @@ class AscendPixtralVisionTransformer(_upstream_pixtral.VisionTransformer):
         return self._freqs_cis
 
     @property
-    def encoder_attention(self) -> AscendPixtralAttention:
-        return cast(AscendPixtralAttention, self.transformer.layers[0].attention)  # type: ignore[attr-defined]
+    def encoder_attention(self) -> MMEncoderAttention:
+        """Attention layer of the first block; all blocks share its settings."""
+        return cast(MMEncoderAttention, self.transformer.layers[0].attention.attn)  # type: ignore[attr-defined]
 
     @property
     def attn_backend(self) -> AttentionBackendEnum:
-        return self.encoder_attention.attn.attn_backend
+        return self.encoder_attention.attn_backend
 
     def _patch_input_step(
         self, out: torch.Tensor, grids: list[tuple[int, int]], device: torch.device

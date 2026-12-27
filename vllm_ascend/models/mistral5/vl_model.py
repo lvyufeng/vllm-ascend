@@ -127,6 +127,11 @@ class AscendMistral5NanoForConditionalGeneration(Mistral5ForConditionalGeneratio
             )
         if hasattr(self.language_model, "get_model_state_cls"):
             self.get_model_state_cls = self.language_model.get_model_state_cls
+        # Keep the text decoder's hybrid contiguous-cache layout explicit on
+        # the wrapper as well (the text model sets this in its own __init__).
+        from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+
+        AscendAttentionBackend.uses_contiguous_cache_components = True
 
         with self._mark_tower_model(vllm_config, "image"):
             self.vision_encoder = AscendPixtralVisionTransformer(
@@ -212,7 +217,7 @@ class AscendMistral5NanoForConditionalGeneration(Mistral5ForConditionalGeneratio
         image_input = self._parse_and_validate_image_input(**kwargs)
         if image_input is None:
             return []
-        return self.encode_images(image_input["images"])
+        return self.embed_images(image_input["images"])
 
     def get_mm_mapping(self):
         from vllm.model_executor.models.module_mapping import MultiModelKeys
@@ -280,10 +285,17 @@ class AscendMistral5NanoForConditionalGeneration(Mistral5ForConditionalGeneratio
         def normalize_name(name: str) -> str | None:
             if name.startswith("mm_embeddings."):
                 name = name[len("mm_embeddings.") :]
+            if name.startswith("model.language_model."):
+                name = name[len("model.") :]
+            elif name.startswith("model.vision_tower."):
+                name = "vision_encoder." + name[len("model.vision_tower.") :]
+            elif name.startswith("model.multi_modal_projector."):
+                name = "vision_language_adapter." + name[len("model.multi_modal_projector.") :]
             if name.startswith("image_tokens_fake_quantizer") or ".image_tokens_fake_quantizer" in name:
                 return None
             if name.startswith("mtp_"):
                 return None
+            name = name.replace(".linear_1.", ".w_in.").replace(".linear_2.", ".w_out.")
             name = name.replace("vision_language_projection.0.", "vision_language_adapter.w_in.")
             name = name.replace("vision_language_projection.2.", "vision_language_adapter.w_out.")
             if name == "vision_language_projection.2.weight":
@@ -358,7 +370,7 @@ class AscendMistral5NanoForConditionalGeneration(Mistral5ForConditionalGeneratio
 
         text_loaded = self.language_model.load_weights(text_weights())
         if text_loaded:
-            loaded.update(text_loaded)
+            loaded.update(f"language_model.{name}" for name in text_loaded)
         return loaded
 
 
