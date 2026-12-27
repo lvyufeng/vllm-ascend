@@ -39,6 +39,7 @@ The following features are the ones exercised by the commands in this guide. Oth
 | Hybrid prefix caching | Experimental, text with BF16 KV only | `--prefix-caching`; see [Section 6.2](#62-hybrid-prefix-caching-opt-in) before enabling |
 | Vision image input | Synthetic image and mixed-request smoke tests on TP8 | `--vision` with `--blocks 2048` |
 | Single-replica crash recovery | Validated on process exit, not a hang detector | `examples/supervise_mistral5.py` |
+| TLS gateway | Loopback-only text evaluation | `examples/mistral5_gateway`, one shared credential |
 | Data parallelism, pipeline parallelism, PD separation, multi-node | Not validated | use the single-node TP8 configuration |
 
 See the [Supported Models](../../user_guide/support_matrix/supported_models.md) and the [Feature Guide](../../user_guide/feature_guide/index.md) for the wider support matrix and feature configuration.
@@ -129,6 +130,10 @@ python tools/convert_mistral5_w8a8.py \
 ```
 
 The output directory must be absent or empty, and the input and output directories must not contain each other. The converter writes `quant_model_description.json` with `model_quant_type` set to `W8A8_DYNAMIC` and a `w8a8_conversion_manifest.json` recording the selected groups, exclusions, and output statistics. The serving script selects `--quantization ascend` automatically when it finds a valid `quant_model_description.json`.
+
+`W8A8` names a quantization format, not a source checkpoint. The EXP measurements here use the official `mistralai/NemoChonk-Nano-95B-A7B-Preview`, not a separately fine-tuned derivative. Record the source repository, revision and shard checksums alongside each conversion. The manifest's `input_index` is a filename, not a unique identifier for the weights.
+
+All four source shards matched the published SHA-256 values for revision `001e8a39c5a0559a4da5683056bcc5547f0a2a18`. As a separate check on EXP, re-quantizing eight sampled rows in each of 56 expert matrices across all 28 MoE layers reproduced the stored weights, scales and offsets. Eight sampled rows from each of the 40 attention output projections also matched the original. This was a sample of the converted weights, not a full reconversion.
 
 Conversion profiles:
 
@@ -274,6 +279,8 @@ cd "$HOME/nano-gateway"
 TLS listens on `127.0.0.1:18443`. The plaintext listener on `127.0.0.1:18444` redirects; never send credentials there. The verifier checks the certificate and host name, reads the private key file locally and prints only verdicts. Replace the generated self-signed certificate with a trusted internal certificate before shared use. Run `./gateway.sh stop` and verify the listeners have closed to roll back without stopping the backend.
 
 This gateway exposes only `GET /v1/models` and the two generation POST routes. It blocks the local probes, limits requests to 2 MiB, checks the top-level field list and limits each credential to 5 requests/s with a burst of 10. It forwards the Bearer token for backend authentication. This is **one shared credential**, not user isolation, token-based quotas or a public API. Use the direct loopback endpoint for benchmarks, cache salts, log probabilities and large images. Keep prefill and decode together on this single TP8 replica.
+
+On the host, `verify` returned the expected redirect, route, authentication, size, field, model-list and rate-limit responses (308, 404, 401, 413, 400, 200 and 429). It does not start a generation. Separate authenticated TLS requests to the live backend verified both POST routes: chat streamed the visible answer `42`, a stop reason and `[DONE]`, and text completion returned the expected answer prefix. The active key was absent from the gateway, supervisor and replica logs checked after the test.
 
 ### 5.4 Multi-Node Online Deployment
 
@@ -512,7 +519,7 @@ The 13,000-repetition filler prompt has 130,020 tokens, and `--reps 13103` gives
 
 ### 8.1 Measurement conditions
 
-Every row below comes from one loopback replica started with `--seqs 32 --blocks 4096 --long-prefill-tokens 2048 --prefill-interval 8`, MTP-3 enabled and prefix caching disabled, on the validated 910C TP8 stack. They are measurements from that run, not a performance guarantee. Two caveats apply to all of them:
+Unless a different profile is specified, these measurements use one loopback replica started with `--seqs 32 --blocks 4096 --long-prefill-tokens 2048 --prefill-interval 8`, MTP-3 enabled and prefix caching disabled, on the validated 910C TP8 stack. They are not a performance guarantee. Two caveats apply:
 
 - **The first sweep after a cold start is not steady state.** A multi-second TTFT tail appeared at 32 clients in some first sweeps and not in others, and a hot repeat at the same concurrency stayed at or below 1.9 s. Warm the service at the concurrency you intend to admit before trusting latency.
 - **Rows are single runs on a shared machine.** One die is used by another process of about 10 GiB, and the container exposes only two dies to `npu-smi`, so memory figures are samples of those two dies, not a total.
@@ -578,6 +585,8 @@ The refusals are the queue limit doing its job, not a crash: every accepted requ
 
 Each phase drains before the next starts. For a timed test, replace `--rounds` with `--duration` in seconds. Each client starts the next request after the previous one finishes until the shared deadline; outstanding responses then drain. Warmup is excluded. Use an isolated replica and compare counters before and after every level. Reject PID changes, missed health checks, incorrect answers, errors, aborts, preemptions and refusals.
 
+MTP-3 proposes up to three draft tokens per step. To verify it is active, check that both `spec_decode_num_draft_tokens_total` and `spec_decode_num_accepted_tokens_total` increase on the same process. Divide the accepted-token delta by the draft-token delta for that workload. This ratio is not a throughput speedup; that requires a matched `--no-mtp` baseline.
+
 ```bash
 python benchmarks/benchmark_mistral5_serving.py --api-key-file "$STATE_DIR/api.key" \
   --workload chat --concurrency 8 --max-tokens 256 --duration 3000
@@ -615,6 +624,18 @@ python benchmarks/benchmark_mistral5_serving.py --api-key-file "$STATE_DIR/api.k
 
 The 16 admission refusals in that replica's lifetime counters were from a separate, deliberate overload run. A subsequent supervised run completed 30,400 requests in 5,668 measured seconds (94 minutes 28 seconds), not two hours. All three stages drained with no incorrect answers, errors, aborts, preemptions or refusals. Fixed 32-client output averaged 1,129 tokens/s at 256 tokens per request. This is not a 24-hour stability claim.
 
+**W8A8 EXP, two-hour timed run after compact allocation**
+
+The three `--duration` commands above ran sequentially on the same supervised TP8 server, using the direct loopback API rather than the rate-limited gateway. Each phase stopped issuing new requests at its deadline and drained the last batch. The measured windows totaled **7,206.835 s**, excluding warmup and transitions. The benchmark completed **43,220 requests and 5,170,869 output tokens**.
+
+| Phase | Completed | Seconds | Requests/s | Output tok/s | Visible answer p95 (s) | End-to-end p95 (s) | MTP accepted |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Chat, 8 clients | 25,680 | 3,000.770 | 8.558 | 226.82 | 1.395 | 1.425 | 45.50% |
+| Fixed, 16 clients | 6,144 | 1,802.676 | 3.408 | 872.52 | 0.724 | 5.590 | 60.55% |
+| Fixed, 32 clients | 11,396 | 2,403.389 | 4.742 | 1,213.86 | 0.939 | 8.027 | 60.89% |
+
+The model accepted 3,290,772 of 5,630,913 proposed tokens (58.44%, excluding warmup). The benchmark reported no failed requests or answer-check failures. Engine counters showed no new aborts, errors, repetition stops, preemptions or admission refusals. All 691 health and device samples passed, with unchanged server PID and 33,072–33,357 MB of device HBM across the two visible dies. The previous short smoke window reached 8.94 s p95 to first visible token at 32 clients, so warmup and workload transitions matter. These synthetic results do not establish an SLA.
+
 ### 8.7 Memory
 
 These historical capacity sweeps predate the private-plane allocation fix in [Section 11.2](#112-one-million-token-memory-account). HBM is device-wide, not just cache memory. The monitoring command exposed two of the eight dies.
@@ -626,6 +647,17 @@ These historical capacity sweeps predate the private-plane allocation fix in [Se
 | W8A8 ALL | 13.21 GiB | 35,677-35,943 | 38,786-38,945 |
 
 The 4096-block override plans 516,222 tokens of KV cache, about 3.94 times 131,072. That is a planning figure, not a concurrency guarantee: fragmentation, queueing and long requests all reduce what is usable.
+
+**After compact allocation**, startup samples on the two visible dies were:
+
+| W8A8 EXP profile | Blocks | Worker memory (MB) | Device HBM (MB) |
+| --- | ---: | ---: | ---: |
+| Text, BF16 KV, prefix off | 4096 | 27,226–27,236 | 30,054–30,326 |
+| Text, BF16 KV, prefix on | 4096 | 27,135–27,139 | 29,961–30,223 |
+| Text, C8, prefix off | 4096 | 24,932–24,936 | 27,758–28,020 |
+| Image input, BF16 KV | 2048 | 22,046–22,070 | 24,897–25,156 |
+
+The default supervised text replica passed all 17 API checks. It retrieved all three 130,020-token needles in 14.292–14.510 s to first token, then passed the exact 131,072 boundary check. With 128 output tokens and six measured rounds per client it returned 108.08 output tokens/s at one client and 1,494.70 aggregate tokens/s at 32. The corresponding TTFT p95 values were 161 and 965 ms. Do not compare these short sweeps directly with the 256-token sustained workloads.
 
 ## 9 Performance Tuning and Recommended Configuration
 
@@ -699,6 +731,8 @@ Contiguous DSA and draft planes cannot overlay whole-page GDP state. Their indep
 
 At 1M, a single request would need `8192 + 4 * (1 + 3) = 8208` usable blocks: one block per 128 attention tokens and four state slots per GDP group. Reserve another block for the permanent null block. **8,209 is a theoretical minimum**, not a safe deployment setting. At 128K the corresponding planner estimate `floor(4096 * 131072 / (1024 + 16)) = 516222` is aggregate capacity, not a constant overhead ratio to extrapolate.
 
+With synthetic TP8 layouts, the pinned CPU planner accepted the minimum of 1,041 blocks at 128K and 8,209 at 1M for both dtypes and rejected one block less. A manual block override replaces the profiled capacity during this check. It is not protection against allocating too much physical memory.
+
 The compact 1M cache could fit the observed EXP budget on paper, with more room under C8. The budget must be re-profiled at the actual context length. This table excludes weights, workspaces, graphs, allocator overhead and other processes. It does not show that the CANN indexer and attention kernels work at 1M or that long-range retrieval is accurate. Keep the launcher and queue limits unchanged pending isolated tests at 256K, 512K and then 1M.
 
 ### 11.3 Prefill latency extrapolation
@@ -708,6 +742,8 @@ The measured TTFT of 14.2–14.6 s for 130,020 tokens would scale to about 115�
 ### 11.4 Precision risk and verification plan
 
 Before compact allocation, an EXP comparison over 61 documents and 5,338 scored tokens measured perplexity 15.27306 with BF16 KV and 15.31686 with C8 (+0.287%). Top-1 agreement was 97.60% and the mean top-20 partition KL lower bound was 0.001561 nats. GSM8K was 1,268/1,319 versus 1,273/1,319. The five-question difference is not evidence of an accuracy improvement.
+
+After compact allocation, C8 passed 17/17 API checks. TTFT at 130,020 tokens was 14.561, 14.360 and 14.351 s for correct start, middle and end retrievals. A forced 22-token continuation of a 131,050-token prompt matched the natural answer through EOS. Workers on the two visible dies used 24,932–24,936 MB after startup. At four rounds per client and 128 output tokens per request, the single-client and 32-client fixed workloads returned 106.22 and 1,447.70 output tokens/s. These runs do not establish a speed advantage over BF16 KV.
 
 Use `--kv-int8` on the text profile, not with `--prefix-caching`. Check all three needle positions, exact context length and API behavior after changing the layout. A large outlier in one tile reduces resolution for its neighbors. Re-run the comparison from Section 7 on representative data before adopting C8. Drain and restart without `--kv-int8` to return to BF16 KV.
 
