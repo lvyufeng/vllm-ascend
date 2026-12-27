@@ -5,6 +5,9 @@ import torch
 from vllm.config import CompilationMode, CUDAGraphMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
+# 55 x 55 patches at spatial_merge_size 2 plus row-break and image-end tokens.
+_MIN_VISION_TOKENS = 55 * 55 + 55
+
 
 class Mistral5NanoConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -15,8 +18,33 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
         if model_config.dtype != torch.bfloat16:
             raise ValueError("Mistral 5 Nano requires --dtype bfloat16")
         mm = model_config.multimodal_config
+        vision_config = getattr(getattr(model_config, "hf_config", None), "vision_config", None)
         if mm is not None and not mm.language_model_only:
-            raise ValueError("Mistral 5 Nano requires --language-model-only")
+            if vision_config is None:
+                raise ValueError("Mistral 5 Nano vision requires a Pixtral vision_config")
+            expected = {
+                "hidden_size": 2048,
+                "intermediate_size": 6144,
+                "num_hidden_layers": 30,
+                "num_attention_heads": 16,
+                "patch_size": 14,
+                "spatial_merge_size": 2,
+            }
+            actual = {key: getattr(vision_config, key, None) for key in expected}
+            if actual != expected:
+                raise ValueError(
+                    f"Ascend Mistral 5 Nano supports only the preview Pixtral vision config {expected}, got {actual}"
+                )
+            if getattr(vision_config, "mm_projector_id", "patch_merge") != "patch_merge":
+                raise ValueError("Ascend Mistral 5 Nano requires patch_merge projector")
+            if getattr(vision_config, "adapter_bias", False):
+                raise ValueError("Ascend Mistral 5 Nano requires adapter_bias=false")
+            max_model_len = getattr(model_config, "max_model_len", None)
+            if max_model_len is not None and max_model_len < _MIN_VISION_TOKENS:
+                raise ValueError(
+                    "Mistral 5 Nano vision requires a --max-model-len of at least "
+                    f"{_MIN_VISION_TOKENS} tokens to fit one maximum-size image"
+                )
         if model_config.quantization not in (None, "ascend"):
             raise ValueError(
                 "Nano supports either no quantization (BF16 dequantized MXFP4) "

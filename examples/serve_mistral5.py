@@ -66,10 +66,14 @@ def serve_args(args) -> list[str]:
     return [
         executable, "serve", str(model), "--served-model-name", MODEL,
         "--host", HOST, "--port", str(args.port),
-        "--middleware", "vllm_ascend.models.mistral5.serving.NanoTextRoutes",
+        "--middleware",
+        "vllm_ascend.models.mistral5.serving.NanoVisionRoutes"
+        if getattr(args, "vision", False)
+        else "vllm_ascend.models.mistral5.serving.NanoTextRoutes",
         "--tokenizer-mode", "mistral", "--config-format", "mistral", "--load-format", "mistral",
         "--reasoning-parser", "mistral", "--tool-call-parser", "mistral", "--enable-auto-tool-choice",
-        "--language-model-only", "--dtype", "bfloat16", *quant, *kv_int8,
+        *([] if getattr(args, "vision", False) else ["--language-model-only"]),
+        "--dtype", "bfloat16", *quant, *kv_int8,
         "--tensor-parallel-size", "8", "--max-model-len", str(CONTEXT),
         "--max-num-seqs", str(args.seqs), "--max-num-batched-tokens", str(args.batch_tokens),
         "--long-prefill-token-threshold", str(args.long_prefill_tokens),
@@ -327,6 +331,11 @@ def main() -> None:
         "--kv-int8",
         action="store_true",
         help="Store sparse MQA main KV as int8 C8 rows; indexer key and MTP draft stay BF16",
+    )
+    launch.add_argument(
+        "--vision",
+        action="store_true",
+        help="Enable the Pixtral image tower (default: text-only launch)",
     )
     for name in ("status", "check"):
         actions.add_parser(name)
