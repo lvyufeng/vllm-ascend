@@ -65,6 +65,33 @@ class TestNanoService(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--prefill-schedule-interval") + 1], "8")
             self.assertEqual(json.loads(cmd[cmd.index("--speculative-config") + 1])["num_speculative_tokens"], 3)
 
+    def test_kv_int8_switch_is_explicit_and_default_off(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("params.json", "tekken.json", "consolidated.safetensors.index.json"):
+                (root / name).touch()
+            base = SimpleNamespace(
+                model=root,
+                port=8000,
+                seqs=32,
+                blocks=4096,
+                batch_tokens=8192,
+                long_prefill_tokens=512,
+                prefill_interval=8,
+                mtp=True,
+                kv_int8=False,
+            )
+            with patch.object(serve.shutil, "which", return_value="/env/bin/vllm"):
+                default_cmd = serve.serve_args(base)
+                base.kv_int8 = True
+                int8_cmd = serve.serve_args(base)
+            self.assertNotIn("--kv-cache-dtype", default_cmd)
+            self.assertEqual(int8_cmd[int8_cmd.index("--kv-cache-dtype") + 1], "int8")
+            self.assertEqual(
+                [a for a in int8_cmd if a != "--kv-cache-dtype" and a != "int8"],
+                default_cmd,
+            )
+
     def test_unsafe_key_is_not_read(self):
         with tempfile.TemporaryDirectory() as directory:
             key = Path(directory) / "test-key"

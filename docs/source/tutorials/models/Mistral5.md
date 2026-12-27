@@ -35,6 +35,7 @@ The following features are the ones exercised by the commands in this guide. Oth
 | MTP-3 speculative decoding | Validated | enabled by default in `examples/serve_mistral5.py` |
 | Decode-only ACL graph | Validated | `FULL_DECODE_ONLY` |
 | Context length | 131,072 tokens total per request | `--max-model-len 131072` |
+| INT8 (C8) main KV cache | Experimental, default off | launcher `--kv-int8` or `--kv-cache-dtype int8`; indexer and MTP draft stay BF16 |
 | Automatic prefix caching | Not used | keep `--no-enable-prefix-caching` |
 | Vision and multimodal input | Not supported in this implementation | keep `--language-model-only` |
 | Data parallelism, pipeline parallelism, PD separation, multi-node | Not validated | use the single-node TP8 configuration |
@@ -210,6 +211,7 @@ Key scheduling options:
 | `--prefill-interval` | 1 | 8 | Admit prefills every N engine steps while other requests decode. `1` interleaves on every step, which slows concurrent long requests. |
 | `--batch-tokens` | 8192 | 8192 | `--max-num-batched-tokens`. Lower it for lower per-step latency or raise it for prefill throughput, then re-measure. |
 | `--mtp` / `--no-mtp` | enabled | enabled | Enables `{"method": "mtp", "num_speculative_tokens": 3}`. Use `--no-mtp` only for baseline or troubleshooting runs. |
+| `--kv-int8` | off | off | Adds `--kv-cache-dtype int8` and stores the DSA main KV plane as packed int8 C8 rows. The indexer key and MTP draft cache remain BF16. See [Section 11](#11-int8-c8-kv-cache-and-1m-context-feasibility). |
 
 The script also sets `--max-model-len 131072`, `--no-enable-prefix-caching`, `--dtype bfloat16`, `--language-model-only`, `--gpu-memory-utilization 0.65`, `--override-generation-config '{"max_new_tokens":8192}'`, and `FULL_DECODE_ONLY`. The context limit is the total prompt plus generated tokens. Prefix caching is deliberately disabled; do not add `--enable-prefix-caching` to this configuration.
 
@@ -525,6 +527,62 @@ For general environment, installation, and parameter questions, refer to the [Pu
 - **KV cache allocation fails:** check die availability and free memory with the operator. Reduce `--blocks` or `--seqs` and revalidate the target context length before admitting requests.
 - **Service is not reachable from another host:** intentional. Use an SSH local forward or an external authenticated gateway; do not change the bind address.
 
-## 11 Declaration
+## 11 INT8 (C8) KV Cache and 1M Context Feasibility
+
+### 11.1 What the C8 path changes
+
+`--kv-int8` (which adds `--kv-cache-dtype int8`) changes only the main KV plane of the eight DSA sparse-MQA blocks. The launcher keeps the switch off by default, so the default command line and behavior are unchanged. When the switch is off, the BF16 layout is still a single `[K(256) | V(256)]` row per token plus an indexer-key row; when it is on, the main plane is stored as one 528-byte row per token:
+
+| Bytes in the main row | Contents |
+| --- | --- |
+| `0..255` | K, symmetric int8, 256 values |
+| `256..511` | V, symmetric int8, 256 values |
+| `512..527` | four FP32 dequantization scales: K tile 0, K tile 1, V tile 0, V tile 1 |
+
+A tile is 128 consecutive values, so K and V each have two independent scales. The quantization boundary is the paged-cache write: the Ascend kernel in `sparse_mqa.py` quantizes each `[K | V]` row per 128-value tile on insertion, with scale `max(abs(tile)) / 127` clamped away from zero. The dequantization boundary is inside `npu_kv_quant_sparse_flash_attention_vllm` (`key_quant_mode=value_quant_mode=2`, `tile_size=128`, `rope_head_dim=0`, `attention_mode=2`): the operator reads the packed row, applies its tile scales and returns the same 512-dimensional output for the query padded with 256 zeros, so the second 256 output elements are still the weighted sum of V. There is no full-cache BF16 dequantization workspace.
+
+The scale view is a zero-copy FP32 reinterpretation of each row tail: with a contiguous main plane of shape `[blocks, kernel_block_size, 1, 528]`, its scale view has shape `[blocks, kernel_block_size, 1, 4]` and strides `(kernel_block_size * 132, 132, 132, 1)` in FP32 elements. The main plane must be contiguous along the last dimension and 4-byte aligned; the backend rejects other views instead of silently copying. The two cache components remain contiguous planes in this order: main plane first, then the indexer plane.
+
+The indexer key is deliberately **not** quantized. It stays a contiguous BF16 `[blocks, kernel_block_size, 1, 128]` plane, so the lightning indexer's top-k selection runs on exactly the same BF16 inputs as the baseline. Only the main K/V used by sparse attention is int8. The MTP draft is a plain dense MQA layer and is also kept in BF16 even when `--kv-cache-dtype int8` is set; the GDP blocks keep their BF16 convolution history and FP32 recurrent state. This makes the C8 change narrower than W8A8 weight quantization and leaves the indexer, draft and GDP numerics untouched.
+
+The per-token cache accounting changes from `(256 + 256 + 128) * 2 = 1280` bytes to `528 + 128 * 2 = 784` bytes, a **38.75% reduction for the DSA rows** (the main KV payload itself drops by 48.4%, but the BF16 indexer row and the four FP32 scales are not reduced). For one 4096-block plan this saves about 1.94 GiB per die out of the reported 24.92 GiB planned KV cache, because only the eight DSA planes shrink.
+
+### 11.2 One-million-token memory account
+
+The 1,048,576-token limit in the model configuration has not been hardware-validated. The following is a planning estimate from the measured 131,072-context configuration (`--num-gpu-blocks-override 4096`, planner reports 516,222 usable tokens and 24.92 GiB per-die KV cache). At 128 tokens per block, one million tokens need at least 8,192 logical blocks. The observed planner overhead (516,222 / 524,288 usable tokens per 4096-block override, about 1.5%) means the override should be about **8,320 blocks** (8,192 minimum plus headroom).
+
+At 4096 blocks the eight DSA planes account for `4096 * 128 * 8 * 1280 = 5.0 GiB` (4.92 GiB for the 516,222 planned tokens). The other **about 19.9 GiB** of the 24.92 GiB plan is per-block GDP convolution/recurrent state and other non-DSA cache, which scales with the block count, not with the DSA token width. At 1M (about 8,320 blocks) that non-DSA part becomes roughly **40.5 GiB**. Therefore:
+
+| Per-die item at ~8,320 blocks | BF16 KV (GiB) | INT8 C8 main KV (GiB) |
+| --- | --- | --- |
+| Eight DSA planes | 10.16 | 6.22 |
+| GDP convolution/recurrent state and other per-block cache | 40.46 | 40.46 |
+| **Planned KV total** | **50.62** | **46.68** |
+| W8A8 EXP weights | 13.36 | 13.36 |
+| Activation and decode graph | ~1.85 | ~1.85 |
+| **Total per die** | **~65.8** | **~61.9** |
+
+Read this table as an estimate, not a measurement: the 40.46 GiB GDP term is inferred from the reported total minus the eight DSA planes, and the planner may pad or reserve additional memory. The conclusion is nonetheless clear. C8 alone is **necessary but not sufficient** for 1M on the current 8-die TP8 node:
+
+- The original-weight checkpoint (23.79 GiB weights) cannot fit even on a fully free 64 GiB die at 1M; use W8A8 EXP (13.36 GiB).
+- With W8A8 EXP and C8, the estimated total is about 61.9 GiB per die. A clean 64 GiB die leaves only about 2 GiB of headroom, which is not enough to treat as a safe deployment margin.
+- One die on the current shared node already has another process using about 10 GiB, leaving roughly 54 GiB. That die cannot start the 1M configuration at all.
+- The dominant 1M cost is the per-block GDP state (about 40.5 GiB), not the DSA KV rows. Quantizing the DSA main KV with C8 removes about 3.94 GiB; also quantizing the indexer key would remove only another 1.0 GiB, so indexer C8 is not a solution by itself.
+
+Recommended paths to a reliable 1M service, in order of expected engineering cost:
+
+1. **Reduce per-block GDP state**: the 8,320-block plan allocates a state slot per block although only `--max-num-seqs` requests are active. Allocating GDP state per active request, or offloading/compressing it, is the only change that removes tens of GiB.
+2. **Use a larger or dedicated memory budget**: for an 8-die node, a clean 64 GiB per die with W8A8 EXP and C8 is borderline; a node with more free HBM or a validated wider parallel configuration is needed for margin. Within this implementation, TP8 is the maximum supported configuration (TP must divide both 16 attention heads and 24 GDP heads; DP/PP/EP are rejected by `Mistral5NanoConfig`). More dies in the same TP group would only help if the DSA KV and GDP state are actually sharded; the single MQA KV head is replicated across TP ranks today.
+3. **Further quantization/offload** (indexer C8, GDP state quantization, host offload) as a research follow-up; none is implemented or validated here.
+
+### 11.3 Prefill latency extrapolation
+
+The measured single-request prefill of 130,020 tokens is 14.2-14.6 s on this TP8 stack. Scaling by tokens linearly (8.06x for 1,048,576 tokens) gives an optimistic **about 115-118 s** per 1M prefill. That is a lower bound: the lightning indexer must score candidate keys for every query, so if its work remains dense in the sequence length the prefill cost grows quadratically, and 130k-to-1M is 65x, or roughly **15-16 minutes**. GDP, MoE and the top-k sparse attention itself are linear in the token count, so the indexer is the component to measure first. With `--max-num-batched-tokens 8192`, a 1M request is also split into about 128 prefill chunks; chunking and the growing prefix should be measured at 256k and 512k before extrapolating further. None of these 1M numbers are measured results.
+
+### 11.4 Precision risk and verification plan
+
+Only the DSA main K/V is quantized. The indexer key, MTP draft, GDP state and all weights stay in their existing precision, so top-k selection and recurrent state remain bit-identical to the baseline path for the same inputs. The main risk is sparse-attention output error from per-128-tile symmetric int8 rounding: every tile has max error up to half an int8 step, and an outlier in a 128-value tile can reduce the resolution of the other 127 values. The dynamic per-token, per-tile FP32 scale absorbs most outliers, but long-context needle retrieval is the most sensitive test because a distant, low-magnitude value can be rounded away and the attention softmax can still amplify it. Use the existing `benchmarks/benchmark_mistral5_serving.py --workload needle` harness at 130k first (start, middle and end), then at 256k, 512k and finally 1M if memory allows. Compare C8 against the same W8A8 EXP BF16-KV capture with `benchmarks/eval_mistral5_w8a8.py` (perplexity, GSM8K, top-1 agreement and the partition-KL proxy): require the same needle answer at all positions and keep the existing gates (for example `--max-ppl-increase 0.02 --max-gsm8k-drop-pp 1 --min-top1 0.90`). Also log the first mismatch and check low-magnitude/zero tiles explicitly; all-zero tiles clamp their scale to `1e-12` and dequantize to exactly zero. Stop and revert to BF16 KV if retrieval fails or the KL gap approaches the W8A8 ALL gap.
+
+## 12 Declaration
 
 This document describes an experimental development-branch deployment. It is not a production support commitment, no released image is claimed to include these changes, and the supported configuration, scripts, and interfaces may change. The service is intended for loopback-only evaluation and must not be exposed publicly or used without an external gateway and an appropriate model license.

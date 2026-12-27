@@ -68,11 +68,13 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
         if cache.enable_prefix_caching:
             raise ValueError("Nano requires --no-enable-prefix-caching")
         if (
-            cache.cache_dtype not in ("auto", "bfloat16")
+            cache.cache_dtype not in ("auto", "bfloat16", "int8")
             or cache.mamba_cache_dtype not in ("auto", "bfloat16")
             or cache.mamba_ssm_cache_dtype not in ("auto", "float32")
         ):
-            raise ValueError("Nano requires BF16 KV and convolution history with FP32 recurrent state")
+            raise ValueError(
+                "Nano requires BF16 or int8 (C8) KV and BF16 convolution history with FP32 recurrent state"
+            )
         if parallel.tensor_parallel_size not in (1, 2, 4, 8):
             raise ValueError("Nano TP size must divide both 16 attention heads and 24 GDP heads")
         if (
@@ -94,6 +96,17 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
             if compilation.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
                 raise ValueError("Nano supports eager execution or FULL_DECODE_ONLY ACLGraph")
         cache.mamba_ssm_cache_dtype = "float32"
+        if cache.cache_dtype == "int8":
+            # ``verify_and_update_model_config`` removes ``index_topk`` so the
+            # upstream indexer-cache machinery stays out of layer construction
+            # (the model __init__ still patches it to zero while building).
+            # The Mistral 5 packed-hybrid block-size hook keys off this field:
+            # without it the generic hybrid path doubles the C8 block from 128
+            # to 256 tokens, and the BF16 MTP draft page then pads every KV
+            # page to 256 KiB. Restore it so the packed hook keeps the native
+            # 128-token block and C8 actually shrinks the KV footprint.
+            text_config = vllm_config.model_config.hf_text_config
+            text_config.index_topk = text_config.ascend_index_topk
         # vLLM runs the shared hybrid cache hook after this model-specific hook.
 
 
