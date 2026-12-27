@@ -5,6 +5,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 _SPEC = importlib.util.spec_from_file_location(
     "benchmark_mistral5_serving", Path(__file__).resolve().parents[3] / "benchmarks" / "benchmark_mistral5_serving.py"
@@ -26,6 +27,20 @@ async def _read(*events):
 
 
 class TestServingBenchmark(unittest.IsolatedAsyncioTestCase):
+    async def test_timed_load_drains_last_request_and_detects_early_exit(self):
+        args = SimpleNamespace(workload="fixed", no_warmup=True, max_tokens=8, duration=5)
+        row = dict(correct=True, output=8, ttft_ms=5, answer_ms=5, e2e_ms=10, tpot_ms=1)
+        with (
+            patch.object(bench, "time", SimpleNamespace(perf_counter=iter([1, 1, 4, 7, 7]).__next__)),
+            patch.object(bench, "issue", AsyncMock(return_value=row)),
+            patch.object(bench, "monitor", AsyncMock()),
+            patch.object(bench, "metrics", AsyncMock(return_value={})),
+        ):
+            report = await bench.benchmark(None, args, 1)
+        self.assertEqual((report["seconds"], report["completed"], report["output_tokens"]), (6, 2, 16))
+        self.assertTrue(bench.validated(report, False))
+        self.assertFalse(bench.validated(dict(report, seconds=4.99), False))
+
     async def test_first_answer_only(self):
         for text, ok in (
             (" 73941\nQuestion:", True),

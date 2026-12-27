@@ -211,7 +211,17 @@ async def benchmark(client, args, concurrency: int) -> dict:
     watcher = asyncio.create_task(monitor(client, stop, peak))
 
     async def worker(index: int) -> list[dict]:
-        return [await issue(client, *prompt(args, index + turn * concurrency)) for turn in range(args.rounds)]
+        if args.duration is None:
+            return [await issue(client, *prompt(args, index + turn * concurrency)) for turn in range(args.rounds)]
+        rows = []
+        # Use one shared deadline after warmup. Do not cancel in-flight requests
+        # at the boundary: they must finish and count in the measured interval.
+        while time.perf_counter() - start < args.duration:
+            row = await issue(client, *prompt(args, index + len(rows) * concurrency))
+            rows.append(row)
+            if "error" in row or not row["correct"]:
+                break
+        return rows
 
     start = time.perf_counter()
     try:
@@ -225,6 +235,8 @@ async def benchmark(client, args, concurrency: int) -> dict:
     rows = [item for batch in batches for item in batch]
     report = summarize(rows, elapsed)
     report.update(workload=args.workload, concurrency=concurrency, peak=peak, counters=delta)
+    if args.duration is not None:
+        report["requested_seconds"] = args.duration
     if args.workload in ("needle", "mixed"):
         report["position"] = args.position
         report["needle_tokens"] = args.needle_tokens
@@ -236,6 +248,8 @@ async def benchmark(client, args, concurrency: int) -> dict:
 
 def validated(report: dict, expect_rejections: bool) -> bool:
     errors = report["errors"]
+    if "requested_seconds" in report and report["seconds"] < report["requested_seconds"]:
+        return False
     if report["incorrect"] or not report["completed"] or report["counters"].get("num_preemptions_total"):
         return False
     if not expect_rejections:
@@ -254,6 +268,10 @@ async def main(args) -> bool:
         raise ValueError("Stay within 128 clients, 8192 output tokens and 13103 filler repetitions")
     if args.workload == "mixed" and args.rounds != 1:
         raise ValueError("Use --rounds 1 for one needle interleaved with short questions")
+    if args.duration is not None and (
+        not 1 <= args.duration <= 86400 or args.workload not in ("chat", "fixed") or args.expect_rejections
+    ):
+        raise ValueError("Use --duration 1..86400 with chat or fixed, without intentional overload")
     token = args.api_key_file.read_text().strip()
     if not token:
         raise ValueError("Expected a nonempty API key")
@@ -285,7 +303,9 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--workload", choices=("fixed", "chat", "needle", "mixed"), default="fixed")
     parser.add_argument("--concurrency", type=int, nargs="+", default=[1])
-    parser.add_argument("--rounds", type=int, default=1, help="Measured requests per client")
+    length = parser.add_mutually_exclusive_group()
+    length.add_argument("--rounds", type=int, default=1, help="Measured requests per client")
+    length.add_argument("--duration", type=int, help="Minimum seconds of closed-loop chat or fixed load per level")
     parser.add_argument("--max-tokens", type=int, default=128, help="Fixed length, or chat budget including reasoning")
     parser.add_argument("--reps", type=int, default=13000, help="Filler repetitions for needle and mixed")
     parser.add_argument("--needle-tokens", type=int, choices=(4, 16), default=16, help="Needle reply budget")
