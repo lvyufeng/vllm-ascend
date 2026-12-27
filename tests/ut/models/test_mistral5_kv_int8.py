@@ -6,9 +6,15 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from vllm.v1.core.kv_cache_planning import _get_kv_cache_groups_uniform_page_size, unify_kv_cache_spec_page_size
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, MambaSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.mistral5 import sparse_mqa
 from vllm_ascend.models.mistral5.config import Mistral5NanoConfig
+from vllm_ascend.worker.v2 import attn_utils
 
 
 def _cache_spec(**overrides):
@@ -60,8 +66,6 @@ class TestSparseMQAInt8Cache(unittest.TestCase):
         self.assertEqual(spec.page_size_bytes, 128 * 784)
 
     def test_allocator_views_are_contiguous_with_expected_strides(self):
-        from vllm_ascend.worker.v2 import attn_utils
-
         spec = _cache_spec()
         raw = torch.zeros(2 * spec.page_size_bytes, dtype=torch.int8)
         main, indexer = attn_utils._reshape_packed_attention_cache(raw, spec, 128, True)
@@ -347,12 +351,6 @@ class TestSparseMQAInt8Cache(unittest.TestCase):
     def test_packed_hybrid_sizing_keeps_128_token_blocks_and_shrinks_common_page(self):
         from vllm.models.mistral.common.layer_pattern import parse_hybrid_layer_pattern
         from vllm.models.mistral.mistral5.nvidia.model import Mistral5ForConditionalGeneration
-        from vllm.v1.core.kv_cache_planning import (
-            _get_kv_cache_groups_uniform_page_size,
-            unify_kv_cache_spec_page_size,
-        )
-        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
-        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, MambaSpec
 
         pattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
         mixers, _ = parse_hybrid_layer_pattern(pattern)
@@ -390,8 +388,14 @@ class TestSparseMQAInt8Cache(unittest.TestCase):
             )
         )
 
+    def test_private_planes_match_planner_and_do_not_alias_gdp(self):
+        for dtype, page_bytes in ((torch.int8, 128 * 1024), (torch.bfloat16, 160 * 1024)):
+            with self.subTest(dtype=dtype):
+                self._check_split_allocation(dtype, page_bytes)
+
+    def _check_split_allocation(self, dtype, page_bytes):
         full = FullAttentionManager.config()
-        layers = {f"dsa.{index}": KVCacheLayerConfig(full, _cache_spec()) for index in range(8)}
+        layers = {f"dsa.{index}": KVCacheLayerConfig(full, _cache_spec(dtype=dtype)) for index in range(8)}
         layers["mtp"] = KVCacheLayerConfig(
             full,
             AttentionSpec(block_size=128, num_kv_heads=1, head_size=256, head_size_v=256, dtype=torch.bfloat16),
@@ -402,14 +406,55 @@ class TestSparseMQAInt8Cache(unittest.TestCase):
             layers[f"gdn.{index}"] = MambaManager.layer_config(mamba, enable_prefix_caching=False)
 
         unified = unify_kv_cache_spec_page_size(layers)
-        self.assertEqual({layer.spec.page_size_bytes for layer in unified.values()}, {128 * 1024})
+        self.assertEqual({layer.spec.page_size_bytes for layer in unified.values()}, {page_bytes})
         self.assertEqual({layer.spec.block_size for layer in unified.values()}, {128})
         groups = _get_kv_cache_groups_uniform_page_size(unified)
         self.assertEqual([len(group.layer_names) for group in groups], [9, 8, 8, 8, 8])
-        self.assertEqual(
-            max(sum(spec.page_size_bytes for spec in group.kv_cache_specs.values()) for group in groups),
-            9 * 128 * 1024,
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="pixtral"), hf_text_config=SimpleNamespace(model_type="mistral5")
+            ),
+            cache_config=SimpleNamespace(
+                get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC, prefix_cache_retention_interval=0
+            ),
+            kv_transfer_config=None,
+            additional_config={},
+            speculative_config=None,
+            attention_config=SimpleNamespace(hisparse_config=None),
         )
+        builder = AscendKVCacheConfigBuilder()
+        blocks = 3
+        plan = builder.get_kv_cache_config_from_groups(config, groups, blocks)
+        attn_groups = [
+            SimpleNamespace(
+                kv_cache_group_id=0,
+                layer_names=[name],
+                kernel_block_size=128,
+                kv_cache_spec=unified[name].spec,
+                backend=sparse_mqa.AscendAttentionBackend,
+            )
+            for name in ("dsa.7", "mtp")
+        ]
+        with (
+            patch.object(attn_utils, "get_current_vllm_config", return_value=config),
+            patch.object(attn_utils, "enable_sfa", return_value=False),
+        ):
+            raw = attn_utils._allocate_kv_cache(plan, {}, torch.device("cpu"))
+            views = attn_utils._reshape_kv_cache_v2(attn_groups, raw, "auto", [128], {}, plan)
+        for name in ("dsa.7", "mtp"):
+            first, second = views[name]
+            self.assertTrue(first.is_contiguous() and second.is_contiguous())
+            self.assertEqual(second.data_ptr() - first.data_ptr(), first.nbytes)
+            self.assertEqual(first.shape[0], blocks)
+        # Eight DSA slots, one draft slot, and nine shared hybrid slots. The
+        # previous MTP backing reserved the entire pool for one draft layer.
+        storage = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in raw.values()}
+        self.assertEqual(sorted(storage.values()), [blocks * page_bytes * n for n in (1, 8, 9)])
+        self.assertEqual(sum(storage.values()), blocks * builder._get_pool_bytes_per_block(config, groups))
+        raw["dsa.7"][-1] = 1
+        raw["mtp"][-1] = 2
+        raw["gdn.0"][-1] = 3
+        self.assertEqual([raw[name][-1].item() for name in ("dsa.7", "mtp", "gdn.0", "dsa.0")], [1, 2, 3, 0])
 
     def test_c8_attention_reference_tracks_bf16_reference(self):
         torch.manual_seed(17)

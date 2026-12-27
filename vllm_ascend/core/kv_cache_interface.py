@@ -13,6 +13,7 @@ from vllm.config import CacheConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheGroup,
     KVCacheSpec,
     KVCacheTensor,
@@ -42,6 +43,31 @@ class KVCacheBackingLayout:
 def get_shared_backing_layers(groups: list[KVCacheGroup]) -> dict[str, str]:
     """The draft group follows its target and shares pages, but not block IDs."""
     return getattr(groups[-1], "backing_layers", {}) if groups else {}
+
+
+def private_hybrid_attention_layers(specs: dict[str, KVCacheSpec]) -> set[str]:
+    """Keep split planes, including the dense draft, off whole-page state slots.
+
+    This is a layout-wide opt-in by the packed spec, not a property of the
+    generic FIA backend used by both the draft and unrelated models.
+    """
+    if not any(getattr(type(spec), "requires_private_hybrid_planes", False) is True for spec in specs.values()):
+        return set()
+    if not any(isinstance(spec, MambaSpec) for spec in specs.values()):
+        return set()
+    return {name for name, spec in specs.items() if isinstance(spec, AttentionSpec)}
+
+
+def private_cache_span(descriptor: KVCacheTensor, specs: dict[str, KVCacheSpec], num_blocks: int) -> int:
+    """Size the worker's independent, zero-based views, including layer-stride gaps.
+
+    The offset and size in the descriptor refer to the shared pool. Neither
+    belongs to a private plane, whose first layer starts at byte zero.
+    """
+    return max(
+        i * descriptor.layer_stride + num_blocks * specs[name].page_size_bytes
+        for i, name in enumerate(descriptor.layers)
+    )
 
 
 @dataclass(kw_only=True)

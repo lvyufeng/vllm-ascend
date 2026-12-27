@@ -40,7 +40,6 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
         install_wide_residual()
         validate_mistral5_quant_config(getattr(vllm_config, "quant_config", None))
-        from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 
         config = vllm_config.model_config.hf_text_config
         # Upstream hard-codes the layer constructors. Scope substitutions to
@@ -59,7 +58,6 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
             patch.multiple(moe, FusedMoEFactory=NanoExperts, ClampedReLU2FeedForward=NanoFFN),
         ):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
-        AscendAttentionBackend.uses_contiguous_cache_components = True
         for module in self.modules():
             if isinstance(module, moe.MistralLatentMoE) and module.shared_experts is not None:
                 fuse_moe_allreduce(module)

@@ -85,6 +85,8 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendPackedAttentionSpec,
     AscendSFAIndexerCacheSpec,
     get_shared_backing_layers,
+    private_cache_span,
+    private_hybrid_attention_layers,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -1001,39 +1003,22 @@ def _allocate_kv_cache(
     # such descriptor a dedicated backing allocation.
     aliases = get_shared_backing_layers(kv_cache_config.kv_cache_groups)
     contig_backings: dict[int, torch.Tensor] = {}
-    contig_attn_layers = None
-    if hybrid_backing is not None:
+    private_layers = private_hybrid_attention_layers(layer_kv_cache_spec)
+    if hybrid_backing is not None and private_layers:
         for desc_idx, desc in enumerate(kv_cache_config.kv_cache_tensors):
             desc_names = get_kv_cache_tensor_layers(desc)
-            if not desc_names or desc_names[0] in aliases:
+            if not desc_names or desc_names[0] not in private_layers or desc_names[0] in aliases:
                 continue
-            needs_contig_backing = False
-            for name in desc_names:
-                spec = layer_kv_cache_spec.get(name)
-                if not isinstance(spec, AttentionSpec) or isinstance(spec, MambaSpec):
-                    continue
-                # Block-strided descriptors already keep each page within its
-                # physical slot, so sharing the hybrid backing is safe.
-                if getattr(spec, "indexes_kv_by_block_stride", False):
-                    continue
-                if contig_attn_layers is None:
-                    try:
-                        contig_attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
-                    except (AttributeError, KeyError, TypeError):
-                        contig_attn_layers = {}
-                layer = contig_attn_layers.get(name) if contig_attn_layers else None
-                backend = layer.get_attn_backend() if layer is not None and hasattr(layer, "get_attn_backend") else None
-                if _uses_contiguous_cache_components(backend, spec):
-                    needs_contig_backing = True
-                    break
-            if not needs_contig_backing:
-                continue
-            required = (
-                desc.offset
-                + (len(desc_names) - 1) * desc.layer_stride
-                + kv_cache_config.num_blocks * layer_kv_cache_spec[desc_names[0]].page_size_bytes
+            required = private_cache_span(desc, layer_kv_cache_spec, kv_cache_config.num_blocks)
+            contig_backings[desc_idx] = _allocate_int8_cache_tensor(required, alignment, device)
+        if contig_backings:
+            logger.info_once(
+                "Hybrid cache: %d blocks, %d shared bytes, %d private bytes across %d contiguous descriptors",
+                kv_cache_config.num_blocks,
+                hybrid_backing.numel(),
+                sum(t.numel() for t in contig_backings.values()),
+                len(contig_backings),
             )
-            contig_backings[desc_idx] = _allocate_int8_cache_tensor(max(required, desc.size), alignment, device)
 
     for desc_idx, kv_cache_tensor in enumerate(kv_cache_config.kv_cache_tensors):
         shared_names = get_kv_cache_tensor_layers(kv_cache_tensor)
@@ -1812,6 +1797,7 @@ def _reshape_kv_cache_v2(
 
     vllm_config = get_current_vllm_config()
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config, shared_kv_cache_layers)
+    private_layers = private_hybrid_attention_layers(layer_kv_cache_spec)
     kv_caches: dict[str, Any] = {}
     # Qwen4 QSA hybrids (Qwen3.8 Flash Next) reconstruct every owner's
     # view from the same deterministic layout that _allocate_kv_cache used:
@@ -1846,7 +1832,7 @@ def _reshape_kv_cache_v2(
                     kv_cache_raw_tensors[layer_name],
                     kv_cache_spec,
                     kernel_block_size,
-                    _uses_contiguous_cache_components(group.backend, kv_cache_spec),
+                    layer_name in private_layers,
                 )
                 continue
 
@@ -2124,7 +2110,7 @@ def _reshape_kv_cache_v2(
                 elif (
                     page_stride_bytes == kv_cache_spec.page_size_bytes
                     and num_blocks_per_kv_block == 1
-                    and _uses_contiguous_cache_components(group.backend, kv_cache_spec)
+                    and layer_name in private_layers
                 ):
                     k_cache, v_cache = create_contiguous_cache_component_views(
                         raw_cache, (k_shape, v_shape), (k_dtype, v_dtype)

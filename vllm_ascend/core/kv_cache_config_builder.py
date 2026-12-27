@@ -50,6 +50,8 @@ from vllm_ascend.core.kv_cache_interface import (
     KVCacheBackingLayout,
     get_shared_backing_layers,
     may_override_num_blocks,
+    private_cache_span,
+    private_hybrid_attention_layers,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
@@ -388,6 +390,17 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         """Return the pool cost used to build the native descriptors."""
         if get_shared_backing_layers(kv_cache_groups):
             return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups[:1])
+        specs = {name: spec for group in kv_cache_groups for name, spec in group.kv_cache_specs.items()}
+        if private_layers := private_hybrid_attention_layers(specs):
+            # Nano's DSA and MTP layers use private contiguous planes. Only
+            # GDP states overlay the shared pool. Charge the same three spans
+            # used by the worker, not just the shared backing reported by Core.
+            probe = self.get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks=1)
+            return probe.kv_cache_tensors[0].size + sum(
+                private_cache_span(desc, specs, 1)
+                for desc in probe.kv_cache_tensors
+                if desc.layers and desc.layers[0] in private_layers
+            )
         native_groups = kv_cache_groups
         kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":

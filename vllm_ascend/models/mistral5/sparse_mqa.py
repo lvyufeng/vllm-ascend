@@ -437,6 +437,10 @@ class AscendMistral5SparseMQACacheSpec(AscendPackedAttentionSpec):
     ``_C8_MAIN_ROW_BYTES``.
     """
 
+    # The MTP layer uses ordinary dense FIA but needs the same independent
+    # contiguous planes. Declare this on the layout, not the global backend.
+    requires_private_hybrid_planes: ClassVar[bool] = True
+
     def _validate_int8_geometry(self) -> None:
         if self.num_kv_heads != 1 or self.head_size != _MQA_HEAD_DIM or self.head_size_v != _MQA_HEAD_DIM:
             raise ValueError(

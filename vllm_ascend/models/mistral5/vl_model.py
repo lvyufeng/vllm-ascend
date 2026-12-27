@@ -127,11 +127,6 @@ class AscendMistral5NanoForConditionalGeneration(Mistral5ForConditionalGeneratio
             )
         if hasattr(self.language_model, "get_model_state_cls"):
             self.get_model_state_cls = self.language_model.get_model_state_cls
-        # Keep the text decoder's hybrid contiguous-cache layout explicit on
-        # the wrapper as well (the text model sets this in its own __init__).
-        from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-
-        AscendAttentionBackend.uses_contiguous_cache_components = True
 
         with self._mark_tower_model(vllm_config, "image"):
             self.vision_encoder = AscendPixtralVisionTransformer(
