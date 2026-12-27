@@ -96,6 +96,17 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
             if compilation.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
                 raise ValueError("Nano supports eager execution or FULL_DECODE_ONLY ACLGraph")
         cache.mamba_ssm_cache_dtype = "float32"
+        if cache.cache_dtype == "int8":
+            # ``verify_and_update_model_config`` removes ``index_topk`` so the
+            # upstream indexer-cache machinery stays out of layer construction
+            # (the model __init__ still patches it to zero while building).
+            # The Mistral 5 packed-hybrid block-size hook keys off this field:
+            # without it the generic hybrid path doubles the C8 block from 128
+            # to 256 tokens, and the BF16 MTP draft page then pads every KV
+            # page to 256 KiB. Restore it so the packed hook keeps the native
+            # 128-token block and C8 actually shrinks the KV footprint.
+            text_config = vllm_config.model_config.hf_text_config
+            text_config.index_topk = text_config.ascend_index_topk
         # vLLM runs the shared hybrid cache hook after this model-specific hook.
 
 

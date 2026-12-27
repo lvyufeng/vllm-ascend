@@ -309,7 +309,10 @@ class TestSparseMQAInt8Cache(unittest.TestCase):
     def test_config_accepts_int8_and_rejects_other_kv_dtypes(self):
         def make_config(cache_dtype):
             return SimpleNamespace(
-                model_config=SimpleNamespace(enforce_eager=True),
+                model_config=SimpleNamespace(
+                    enforce_eager=True,
+                    hf_text_config=SimpleNamespace(ascend_index_topk=2048),
+                ),
                 compilation_config=SimpleNamespace(mode=None, cudagraph_mode=None),
                 cache_config=SimpleNamespace(
                     enable_prefix_caching=False,
@@ -332,8 +335,81 @@ class TestSparseMQAInt8Cache(unittest.TestCase):
             config = make_config(dtype)
             Mistral5NanoConfig.verify_and_update_config(config)
             self.assertEqual(config.cache_config.mamba_ssm_cache_dtype, "float32")
+            text_config = config.model_config.hf_text_config
+            if dtype == "int8":
+                # The packed hybrid block-size hook keys off index_topk.
+                self.assertEqual(text_config.index_topk, text_config.ascend_index_topk)
+            else:
+                self.assertFalse(hasattr(text_config, "index_topk"))
         with self.assertRaisesRegex(ValueError, "BF16 or int8"):
             Mistral5NanoConfig.verify_and_update_config(make_config("fp8"))
+
+    def test_packed_hybrid_sizing_keeps_128_token_blocks_and_shrinks_common_page(self):
+        from vllm.models.mistral.common.layer_pattern import parse_hybrid_layer_pattern
+        from vllm.models.mistral.mistral5.nvidia.model import Mistral5ForConditionalGeneration
+        from vllm.v1.core.kv_cache_planning import (
+            _get_kv_cache_groups_uniform_page_size,
+            unify_kv_cache_spec_page_size,
+        )
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, MambaSpec
+
+        pattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+        mixers, _ = parse_hybrid_layer_pattern(pattern)
+        config = SimpleNamespace(
+            model_type="mistral5",
+            num_hidden_layers=len(mixers),
+            hybrid_layer_pattern=pattern,
+            layer_types=None,
+            ffn_layer_types=None,
+            index_topk=2048,
+            index_head_dim=128,
+            dsa_fp8_indexer=False,
+            index_topk_pattern=["F" if mixer == "full_attention" else "D" for mixer in mixers],
+        )
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=config),
+            cache_config=SimpleNamespace(block_size=128),
+            speculative_config=None,
+        )
+        c8_spec = sparse_mqa.AscendMistral5SparseMQABackend.customize_spec(
+            AttentionSpec(block_size=1, num_kv_heads=1, head_size=256, dtype=torch.int8)
+        )
+        self.assertEqual(c8_spec.page_size_bytes, 784)
+        block_size = Mistral5ForConditionalGeneration.get_packed_hybrid_block_size(
+            vllm_config, c8_spec.page_size_bytes, 123648, 128
+        )
+        self.assertEqual(block_size, 128)
+        # The packed hook is what stops the generic hybrid alignment from
+        # doubling the C8 block to 256 tokens (which let the BF16 MTP draft
+        # page grow to 256 KiB and padded every page to it).
+        config.index_topk = None
+        self.assertIsNone(
+            Mistral5ForConditionalGeneration.get_packed_hybrid_block_size(
+                vllm_config, c8_spec.page_size_bytes, 123648, 128
+            )
+        )
+
+        full = FullAttentionManager.config()
+        layers = {f"dsa.{index}": KVCacheLayerConfig(full, _cache_spec()) for index in range(8)}
+        layers["mtp"] = KVCacheLayerConfig(
+            full,
+            AttentionSpec(block_size=128, num_kv_heads=1, head_size=256, head_size_v=256, dtype=torch.bfloat16),
+            is_draft=True,
+        )
+        mamba = MambaSpec(shapes=((123648,),), dtypes=(torch.int8,), block_size=128)
+        for index in range(32):
+            layers[f"gdn.{index}"] = MambaManager.layer_config(mamba, enable_prefix_caching=False)
+
+        unified = unify_kv_cache_spec_page_size(layers)
+        self.assertEqual({layer.spec.page_size_bytes for layer in unified.values()}, {128 * 1024})
+        self.assertEqual({layer.spec.block_size for layer in unified.values()}, {128})
+        groups = _get_kv_cache_groups_uniform_page_size(unified)
+        self.assertEqual([len(group.layer_names) for group in groups], [9, 8, 8, 8, 8])
+        self.assertEqual(
+            max(sum(spec.page_size_bytes for spec in group.kv_cache_specs.values()) for group in groups),
+            9 * 128 * 1024,
+        )
 
     def test_c8_attention_reference_tracks_bf16_reference(self):
         torch.manual_seed(17)
