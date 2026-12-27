@@ -569,7 +569,7 @@ Hot repeats at 32 clients reached 1,559 tok/s with the original weights at a 128
 | W8A8 EXP | 14.54 / 14.30 / 14.30 | 14.43 | 30.59 | 15.79 / 2.00 |
 | W8A8 ALL | 14.57 / 14.37 / 14.36 | 14.50 | 30.62 | 15.57-16.20 / 1.58-2.31 |
 
-Every retrieval returned the correct first line. At the exact boundary, a 131,050-token prompt with a forced 22-token continuation reached a total of 131,072 tokens on all three profiles, and the forced output matched the natural answer token for token up to its end-of-sequence. Only the 131,072 total is validated; the 1,048,576 figure in the model configuration is a limit, not a tested capacity.
+Every retrieval returned the correct first line. At the exact boundary, a 131,050-token prompt with a forced 22-token continuation reached a total of 131,072 tokens on all three profiles, and the forced output matched the natural answer token for token up to its end-of-sequence. The three-profile comparison stops at 131,072. See [Section 11.3](#113-isolated-long-context-measurements) for a separate single-request experiment with EXP.
 
 ### 8.5 Deliberate overload
 
@@ -716,7 +716,7 @@ Each DSA row shrinks from `(256 + 256 + 128) * 2 = 1280` bytes to `528 + 128 * 2
 
 ### 11.2 One-million-token memory account
 
-The launcher caps each request at **131,072 tokens including output**. The checkpoint's 1,048,576 positions are not a validated serving limit. In particular, `Available KV cache memory` (about 24.8 GiB per rank in earlier EXP runs) is a **budget before the override**, not the allocation at 4,096 blocks.
+The launcher caps each request at **131,072 tokens including output**. The separate 1,048,576-position experiment does not change this limit. `Available KV cache memory` is the **budget before the override**, not the allocation at 4,096 blocks.
 
 With TP8, MTP-3 and prefix caching off, eight DSA layers and one BF16 draft use a single attention group. Each of four GDP groups contains eight state layers. The largest group determines the shared backing size. A raw GDP state uses 123,648 bytes per rank. The DSA pages have 128 tokens each: 163,840 bytes for BF16 or 100,352 bytes for C8 before padding. The draft needs 131,072 bytes, so the common attention page is 160 KiB or 128 KiB respectively.
 
@@ -727,17 +727,33 @@ Contiguous DSA and draft planes cannot overlay whole-page GDP state. Their indep
 | 4,096 blocks, before compact allocation | 16.875 | 13.500 |
 | 4,096 blocks, compact allocation | 11.250 | 9.000 |
 | 8,209 blocks, projected minimum for one 1M request | 22.547 | 18.037 |
-| 8,320 blocks, projection with 111 extra blocks | 22.852 | 18.281 |
+| 8,320 blocks, BF16 measured and C8 projected | 22.852 | 18.281 |
 
 At 1M, a single request would need `8192 + 4 * (1 + 3) = 8208` usable blocks: one block per 128 attention tokens and four state slots per GDP group. Reserve another block for the permanent null block. **8,209 is a theoretical minimum**, not a safe deployment setting. At 128K the corresponding planner estimate `floor(4096 * 131072 / (1024 + 16)) = 516222` is aggregate capacity, not a constant overhead ratio to extrapolate.
 
 With synthetic TP8 layouts, the pinned CPU planner accepted the minimum of 1,041 blocks at 128K and 8,209 at 1M for both dtypes and rejected one block less. A manual block override replaces the profiled capacity during this check. It is not protection against allocating too much physical memory.
 
-The compact 1M cache could fit the observed EXP budget on paper, with more room under C8. The budget must be re-profiled at the actual context length. This table excludes weights, workspaces, graphs, allocator overhead and other processes. It does not show that the CANN indexer and attention kernels work at 1M or that long-range retrieval is accurate. Keep the launcher and queue limits unchanged pending isolated tests at 256K, 512K and then 1M.
+At 1M, the EXP server reported 24.77 GiB available per rank. With 8,320 blocks it allocated 12,268,339,200 bytes each for shared and private buffers (22.852 GiB total per rank). The resulting 1,062,884-token cache estimate is not a per-request limit. This table excludes weights, workspaces, graphs, allocator overhead and other processes.
 
-### 11.3 Prefill latency extrapolation
+### 11.3 Isolated long-context measurements
 
-The measured TTFT of 14.2–14.6 s for 130,020 tokens would scale to about 115–118 s at 1M under a purely linear model, or 15–16 minutes under a purely quadratic one. These are illustrations, not bounds or measurements. The indexer scores a growing pool of candidate keys. A lone request could use the whole 8,192-token step budget (128 full chunks). If other requests remain eligible throughout, the 2,048-token cap would require at least 512 chunks. Measure indexer time, peak memory and tail latency before changing the limit.
+The official EXP weights ran on a separate loopback replica with TP8, MTP-3, BF16 KV, prefix caching off and an 8,192-token step budget. Only one request ran at a time. The experimental launcher used `--max-model-len 1048576`, `--num-gpu-blocks-override 8320` and `--max-num-queued-tokens 1064960`. The 4,718,454-byte prompt required a private 6 MiB text-body limit. Neither the normal launcher nor the 2 MiB gateway was used for these requests.
+
+The test inserted a different five-digit code at the indicated position in repeated English filler and asked for it at the end. It checked the first line and natural stop, and reconciled token counts with both Tekken and the engine counters. TTFT is measured to the first nonempty text in the stream. Each entry below is one observation, not a percentile.
+
+| Input tokens | Code position | TTFT (s) | Output tokens | Correct |
+| ---: | --- | ---: | ---: | --- |
+| 262,120 | Middle | 37.610 | 4 | Yes |
+| 524,260 | Middle | 109.103 | 4 | Yes |
+| 1,048,550 | Start | 354.926 | 9 | Yes |
+| 1,048,550 | Middle | 355.028 | 9 | Yes |
+| 1,048,550 | End | 354.575 | 9 | Yes |
+
+For the exact limit, two more requests used the same middle prompt. Their prompt token IDs matched. Natural generation stopped after nine tokens, including EOS. With `ignore_eos` enabled, the same first nine tokens were followed by 17 more, so **1,048,550 input + 26 output = 1,048,576 tokens**. Only the natural answer was scored. The extra text after EOS tests length, not quality.
+
+All seven requests drained without errors, aborts, preemptions or admission refusals. Across 235 samples, peak KV usage was 98.67%. Device-wide HBM peaked at 45,694 and 45,436 MB on the two visible dies. With almost the entire KV pool in use and about six minutes to first text, keep this test separate from interactive traffic.
+
+The three longest streams had 30 proposed and 14 accepted draft tokens in total. This confirms speculative decoding activity on this stack, not the precise kernel dispatch or support across versions. The public fused inference attention documentation lists a KV length limit of 262,144 for a single-query decode path. Revalidate on any different software stack. Simple retrieval in repetitive input does not establish multi-document reasoning quality, sustained long outputs, concurrent 1M service or C8 compatibility at 1M.
 
 ### 11.4 Precision risk and verification plan
 
