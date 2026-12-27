@@ -219,7 +219,38 @@ The script also sets `--max-model-len 131072`, `--no-enable-prefix-caching`, `--
 
 **Remote access.** The server must remain bound to `127.0.0.1`. If you need to reach it from another host, use an SSH local forward or an external authenticated gateway; do not change the bind address to `0.0.0.0`.
 
-### 5.2 Multi-Node Online Deployment
+### 5.2 Supervised Service (Optional)
+
+For unattended evaluation, `examples/supervise_mistral5.py` wraps the launcher with crash recovery. It reuses the same state directory, ownership checks, launch arguments, private `auth.yaml` and process stop logic. It never copies or prints the API key, and it keeps the service on `127.0.0.1`.
+
+Start a detached supervisor with the recommended configuration:
+
+```bash
+python examples/supervise_mistral5.py --state-dir "$STATE_DIR" \
+  start "$CONVERTED_MODEL_PATH" \
+  --seqs 32 --blocks 4096 --long-prefill-tokens 2048 --prefill-interval 8
+python examples/supervise_mistral5.py --state-dir "$STATE_DIR" status
+```
+
+Use `run` instead of `start` to keep the supervisor in the foreground (for example under a service manager). `status` reports the ownership-checked supervisor and replica PIDs; it does not read or display credentials. The supervisor writes its own `supervisor.json` and `supervisor.log` (0600) in the state directory. The log contains only lifecycle events, with credentials redacted and no prompts or generated output; it is not an access log.
+
+After a crash, the replica restarts with exponential backoff. Defaults are a 5 s base, a 300 s ceiling, at most 5 restarts inside a 1,800 s window, and a 600 s stable-run reset. Tune them with `--backoff-base`, `--backoff-max`, `--max-restarts`, `--restart-window` and `--stable-seconds`. If the restart budget is exhausted, the supervisor exits non-zero instead of looping forever.
+
+If the API server dies abnormally, its `VLLM::EngineCore` and `VLLM::Worker_TP*` descendants can survive and keep holding device memory. The supervisor snapshots the server's descendant PIDs and identities while it runs and persists them in `supervisor.json`. Before a restart it re-checks each snapshot entry (PID, creation time, process name and command line) and terminates only the matching processes with `SIGTERM`, then `SIGKILL` after `--orphan-timeout` seconds (default 30, bounded by `--max-descendants`, default 64). Mismatched or already-exited entries are skipped with an `orphan_skipped` event and never signalled. If any orphan survives, the supervisor logs `orphan_reap_failed` and `restart_refused`, keeps the surviving entries for a later supervisor, and exits non-zero instead of starting a replica that would compete for device memory.
+
+Stop the supervised replica through the supervisor so it is not mistaken for a crash:
+
+```bash
+python examples/supervise_mistral5.py --state-dir "$STATE_DIR" stop --if-idle --expect-pid <server pid>
+```
+
+The supervisor drains the child through the launcher, records a deliberate stop and exits without restarting it. Sending `SIGTERM`/`SIGINT` to the supervisor, or stopping the child through the launcher's guarded `stop` (which sends `SIGTERM`), is also treated as deliberate. `SIGKILL`, a segfault or any other abnormal exit is restarted.
+
+**Boundaries.** The supervisor does not expose the service, authenticate clients or replace the gateway. Refuse-to-start checks reject a second supervisor and any already-running owned replica; never use `pkill -f`. If the supervisor itself is killed with `SIGKILL`, its child keeps running and a new supervisor refuses to start until that replica is stopped with `examples/serve_mistral5.py ... stop --if-idle`. Do not run the launcher's `start` while a supervisor is active; use the supervisor's `stop`/`status` paths.
+
+**Rollback.** Run `supervise_mistral5.py ... stop --if-idle`, confirm `status` reports no running supervisor or replica, then start and stop the service with `examples/serve_mistral5.py` exactly as in [Section 5.1](#51-single-node-online-deployment). `supervisor.json` and `supervisor.log` can be left in place or removed after the supervisor exits; the launcher does not depend on them.
+
+### 5.3 Multi-Node Online Deployment
 
 Not covered by this experimental validation. Use the single-node TP8 configuration in [Section 5.1](#51-single-node-online-deployment).
 
