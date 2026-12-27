@@ -178,9 +178,9 @@ def _read_key(path: str) -> str:
         raise CheckFailure("could not read the local API key file") from error
     finally:
         os.close(fd)
-    if len(raw) > MAX_KEY_BYTES + 1:
+    raw = raw.removesuffix(b"\n")
+    if len(raw) > MAX_KEY_BYTES:
         raise CheckFailure("API key is too long")
-    raw = raw.rstrip(b"\r\n")
     if not raw:
         raise CheckFailure("API key file is empty")
     try:
@@ -230,13 +230,15 @@ def _check_rate_limit(port: int, context: ssl.SSLContext) -> None:
     headers = [variant for variant in variants for _ in range(6)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(headers)) as pool:
         statuses = list(pool.map(burst, headers))
+    if 401 not in statuses or not set(statuses) <= {401, 429}:
+        raise CheckFailure("per-credential rate limit: expected only authentication and rate-limit refusals")
     if 429 not in statuses:
         raise CheckFailure("per-credential rate limit: HTTP 429 was not observed across header variants")
 
     repeated = [f"bearer {fake}"] * 4
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(repeated)) as pool:
         repeated_statuses = list(pool.map(burst, repeated))
-    if 429 not in repeated_statuses:
+    if 429 not in repeated_statuses or not set(repeated_statuses) <= {401, 429}:
         raise CheckFailure("per-credential rate limit: case/whitespace variant reached a separate bucket")
     print("PASS per-credential rate limit: header variants share one bucket (HTTP 429)")
 
@@ -276,7 +278,11 @@ def _run_checks(port: int, redirect_port: int, key: str, model: str, ca_file: st
 
     status, body = _request(port, "GET", "/v1/models", context=context, authorization=f"Bearer {key}")
     _expect(status, 200, "normal request")
-    if model.encode() not in body:
+    try:
+        ids = [item["id"] for item in json.loads(body)["data"]]
+    except (ValueError, TypeError, KeyError):
+        raise CheckFailure("normal request: malformed model list") from None
+    if ids != [model]:
         raise CheckFailure("normal request: expected model id was not returned")
 
     _check_rate_limit(port, context)

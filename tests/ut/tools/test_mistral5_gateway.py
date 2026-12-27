@@ -96,8 +96,7 @@ def _run_policy(cases):
     result = subprocess.run(
         ["perl", "-I", str(_EXAMPLE / "perl"), "-e", _PERL_DRIVER],
         input=json.dumps(encoded).encode(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         check=False,
     )
     if result.returncode != 0:
@@ -205,7 +204,15 @@ class GatewayVerifyHelpersTest(unittest.TestCase):
             with self.assertRaises(verify.CheckFailure):
                 verify._read_key(str(link))
 
-            for content in (b"", b"token 123\n", b"token\n123\n", b"token\x01\n", "token-é\n".encode()):
+            for content in (
+                b"",
+                b"token 123\n",
+                b"token\n123\n",
+                b"token\x01\n",
+                "token-é\n".encode(),
+                b"x" * 513,
+                b"token\n\n",
+            ):
                 path.write_bytes(content)
                 path.chmod(0o600)
                 with self.subTest(content=content):
@@ -215,9 +222,11 @@ class GatewayVerifyHelpersTest(unittest.TestCase):
 
             path.write_bytes(b"token_123\n")
             path.chmod(0o600)
-            with patch.object(verify.os, "geteuid", return_value=os.geteuid() + 1):
-                with self.assertRaises(verify.CheckFailure):
-                    verify._read_key(str(path))
+            with (
+                patch.object(verify.os, "geteuid", return_value=os.geteuid() + 1),
+                self.assertRaises(verify.CheckFailure),
+            ):
+                verify._read_key(str(path))
 
     @unittest.skipUnless(shutil.which("openssl"), "openssl is needed for the TLS test")
     def test_request_verifies_certificate(self):

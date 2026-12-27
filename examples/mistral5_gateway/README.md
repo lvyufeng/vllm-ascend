@@ -41,7 +41,7 @@ The gateway only needs `nginx`, the `ngx_http_perl_module.so` module, the
 matching `nginx.pm`/`auto/nginx/nginx.so` Perl support (provided by
 `libnginx-mod-http-perl`), `openssl`, `perl` with core `JSON::PP`, and
 `python3`. `gateway.sh` looks for the system nginx and module automatically;
-set `NGINX_BIN` only to select a different system build. There are no bundled
+use `--nginx /absolute/path/to/nginx` to select a different system build. There are no bundled
 binaries in this directory.
 
 If the target account has no root, download the same Ubuntu 22.04 packages
@@ -62,8 +62,8 @@ the package's Perl files visible to the gateway's `perl_modules perl;` path:
 symlink `perl/nginx.pm` and `perl/auto` in the deployed gateway directory to
 the unpacked
 `$PREFIX/root/usr/lib/aarch64-linux-gnu/perl5/5.34/...` files, and run with
-`NGINX_BIN="$PREFIX/root/usr/sbin/nginx"`. The installed-system case needs
-neither the symlinks nor `NGINX_BIN`.
+`--nginx "$PREFIX/root/usr/sbin/nginx"` on `check` and `start`. The installed-system case needs
+neither the symlinks nor `--nginx`.
 
 ## Start, verify and stop on the target
 
@@ -78,14 +78,12 @@ chmod +x gateway.sh verify_gateway.py
 ```
 
 Defaults are TLS on `127.0.0.1:18443`, plaintext redirect on
-`127.0.0.1:18444`, upstream `127.0.0.1:8000`. The existing `NANO_*` variables
-can move the loopback ports without editing the checked-in config:
+`127.0.0.1:18444`, upstream `127.0.0.1:8000`. To override the defaults, pass
+the same port options to `check`, `start` and `verify`. For example, instead of the default start above:
 
 ```bash
-NANO_GATEWAY_PORT=18443 \
-NANO_GATEWAY_REDIRECT_PORT=18444 \
-NANO_UPSTREAM_PORT=8000 \
-./gateway.sh start
+./gateway.sh start --port 18443 --redirect-port 18444 --upstream-port 8000
+./gateway.sh verify --state-dir "$STATE_DIR"
 ```
 
 Run verification **on the gateway host**. To run it on a remote target, execute it
@@ -93,10 +91,10 @@ there over SSH instead of opening a local forward and reading the key
 remotely:
 
 ```bash
-ssh <gateway-host> 'cd "$HOME/nano-gateway" && ./gateway.sh verify'
+ssh "${GATEWAY_HOST:?set the SSH host}" 'cd "$HOME/nano-gateway" && ./gateway.sh verify'
 ```
 
-`gateway.sh verify` passes only the key file path to `verify_gateway.py`; the
+`gateway.sh verify` defaults to `--state-dir "$HOME/nano_service"`. It passes only the key file path to `verify_gateway.py`; the
 script reads that file into memory, uses it in the `Authorization` header, and
 prints only statuses. Before reading, it checks that the key path is a regular
 file (not a symlink), owned by the current user, not accessible by group or
@@ -130,38 +128,32 @@ cd "$HOME/nano-gateway"
 ./gateway.sh stop
 ```
 
-`stop` signals the PID in `tmp/nginx.pid` only after checking that it belongs
+`stop` requests graceful shutdown of the PID in `tmp/nginx.pid` only after checking that it belongs
 to the current user and is an nginx master started for this exact `-p` prefix
 and `tmp/nginx.conf`; a stale or recycled PID is left alone. It does not stop,
-restart or reconfigure the Nano service.
+restart or reconfigure the Nano service. Verify that the master and its listeners have exited before restarting.
 
 ## Mock verification without the service or NPU
 
 Only use a throwaway directory on the target, independent loopback ports, a
 fake backend and a generated fake key. This path never reads `api.key`.
 When using a rootless unpacked runtime, replace `PREFIX` and add the `perl/`
-symlinks described above; otherwise omit `NGINX_BIN`.
+symlinks described above and append `--nginx "$PREFIX/root/usr/sbin/nginx"` to the start command.
 
 ```bash
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/gateway-mock.XXXXXX")"
 cp -r examples/mistral5_gateway "$TMP/gateway"
 cd "$TMP/gateway"
-NANO_GATEWAY_PORT=28443 \
-NANO_GATEWAY_REDIRECT_PORT=28444 \
-NANO_UPSTREAM_PORT=28080 \
-NGINX_BIN="${PREFIX:+$PREFIX/root/usr/sbin/nginx}" \
-./gateway.sh start
+./gateway.sh start --port 28443 --redirect-port 28444 --upstream-port 28080
 python3 verify_gateway.py --port 28443 --redirect-port 28444 --mock-upstream 28080
 ./gateway.sh stop
-rm -rf "$TMP"
 ```
 
 `--mock-upstream` starts a fake backend with a random token for the duration
 of the check. The rate-limit check uses a separate random fake token and sends
 `Bearer`, `bearer`, `BEARER` and repeated-whitespace variants; `429` must be
-observed for the shared bucket. If the rate limiter treats header case as
-different credentials, or gives missing/malformed headers an empty unlimited
-key, this check fails.
+observed for the shared bucket. The check uses an invalid credential and
+requires only 401 and 429 responses. It is not a test of multi-tenant isolation.
 
 ## Tests
 
@@ -170,7 +162,7 @@ mock requests; they do not start nginx, the Nano service or an NPU. Run them
 with the repository's normal CPU test command, for example on the target:
 
 ```bash
-nice -n 19 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+nice -n 19 env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
   python3 -m pytest -q tests/ut/tools/test_mistral5_gateway.py
 ```
 
@@ -190,7 +182,7 @@ ownership gate.
 - The field whitelist is a top-level JSON key whitelist for the two POST
   generation routes. Nested message/tool objects are forwarded for the
   service to validate.
-- The rate limiter is in-memory per nginx worker. Valid-but-unknown token
+- The rate limiter uses an nginx shared-memory zone. Valid-but-unknown token
   values can still create buckets up to the shared-memory zone limit; missing
   and malformed headers do not create unbounded distinct keys.
 - `access_log` is off. nginx's error log is kept at `warn` for operation, and
@@ -200,5 +192,4 @@ ownership gate.
   verification script pins it through `--ca-file`; it does not disable
   certificate or hostname verification.
 - This source does not modify `examples/serve_mistral5.py`, the supervisor,
-  the service state directory or any model deployment configuration. It adds
-  no environment variables beyond the existing `NANO_*`/`NGINX_BIN` overrides.
+  the service state directory or any model deployment configuration.

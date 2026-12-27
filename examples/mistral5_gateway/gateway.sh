@@ -3,36 +3,59 @@
 # Start, stop and validate the loopback-only Nano intranet gateway.
 # All TLS and HTTP traffic stays on 127.0.0.1. Reach it through an SSH forward.
 set -euo pipefail
+umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ACTION="${1:-}"
-LISTEN_PORT="${NANO_GATEWAY_PORT:-18443}"
-REDIRECT_PORT="${NANO_GATEWAY_REDIRECT_PORT:-18444}"
-UPSTREAM_PORT="${NANO_UPSTREAM_PORT:-8000}"
-STATE_DIR="${NANO_STATE_DIR:-$HOME/nano_service}"
+LISTEN_PORT=18443
+REDIRECT_PORT=18444
+UPSTREAM_PORT=8000
+STATE_DIR="$HOME/nano_service"
+NGINX_PATH=''
 
 die() { echo "gateway: $*" >&2; exit 1; }
+usage() { die "usage: $0 {check|start|stop|verify} [--port N] [--redirect-port N] [--upstream-port N] [--state-dir DIR] [--nginx PATH]"; }
+
+[[ $# -gt 0 ]] || usage
+shift
+while [[ $# -gt 0 ]]; do
+    [[ $# -ge 2 && -n $2 ]] || usage
+    case "$1" in
+        --port) LISTEN_PORT="$2" ;;
+        --redirect-port) REDIRECT_PORT="$2" ;;
+        --upstream-port) UPSTREAM_PORT="$2" ;;
+        --state-dir) STATE_DIR="$2" ;;
+        --nginx) NGINX_PATH="$2" ;;
+        *) usage ;;
+    esac
+    shift 2
+done
 
 validate_port() {
     local name="$1" value="$2"
     case "$value" in
-        ''|*[!0-9]*) die "$name must be a port number" ;;
+        ''|0*|*[!0-9]*|??????*) die "$name must be a port number without leading zeros" ;;
     esac
     if [ "$value" -lt 1 ] || [ "$value" -gt 65535 ]; then
         die "$name must be between 1 and 65535"
     fi
 }
 
-validate_port NANO_GATEWAY_PORT "$LISTEN_PORT"
-validate_port NANO_GATEWAY_REDIRECT_PORT "$REDIRECT_PORT"
-validate_port NANO_UPSTREAM_PORT "$UPSTREAM_PORT"
+validate_port --port "$LISTEN_PORT"
+validate_port --redirect-port "$REDIRECT_PORT"
+validate_port --upstream-port "$UPSTREAM_PORT"
 if [ "$LISTEN_PORT" = "$REDIRECT_PORT" ] || [ "$LISTEN_PORT" = "$UPSTREAM_PORT" ] || [ "$REDIRECT_PORT" = "$UPSTREAM_PORT" ]; then
     die "gateway, redirect and upstream ports must be distinct"
 fi
 
 resolve_bin() {
     local candidate
-    for candidate in "${NGINX_BIN:-}" "$(command -v nginx 2>/dev/null || true)" /usr/sbin/nginx /usr/local/sbin/nginx; do
+    if [[ -n $NGINX_PATH ]]; then
+        [[ $NGINX_PATH == /* && -x $NGINX_PATH ]] && "$NGINX_PATH" -v >/dev/null 2>&1 || return 1
+        echo "$NGINX_PATH"
+        return 0
+    fi
+    for candidate in "$(command -v nginx 2>/dev/null || true)" /usr/sbin/nginx /usr/local/sbin/nginx; do
         if [ -n "$candidate" ] && [ -x "$candidate" ] && "$candidate" -v >/dev/null 2>&1; then
             echo "$candidate"
             return 0
@@ -47,23 +70,18 @@ resolve_module() {
     bin="$(resolve_bin)" || return 1
     bin_prefix="$(dirname "$(dirname "$bin")")"
     for candidate in \
-        /usr/lib/nginx/modules/ngx_http_perl_module.so \
-        /usr/lib64/nginx/modules/ngx_http_perl_module.so \
-        /usr/share/nginx/modules/ngx_http_perl_module.so \
         "$bin_prefix/lib/nginx/modules/ngx_http_perl_module.so" \
         "$bin_prefix/lib64/nginx/modules/ngx_http_perl_module.so" \
         "$bin_prefix/modules/ngx_http_perl_module.so" \
+        /usr/lib/nginx/modules/ngx_http_perl_module.so \
+        /usr/lib64/nginx/modules/ngx_http_perl_module.so \
+        /usr/share/nginx/modules/ngx_http_perl_module.so \
         "$ROOT/modules/ngx_http_perl_module.so"; do
         if [ -r "$candidate" ]; then
             echo "$candidate"
             return 0
         fi
     done
-    candidate="$(find /usr/lib /usr/lib64 /usr/share -name ngx_http_perl_module.so -print -quit 2>/dev/null || true)"
-    if [ -n "$candidate" ]; then
-        echo "$candidate"
-        return 0
-    fi
     return 1
 }
 
@@ -76,7 +94,7 @@ stage() {
     mkdir -p "$ROOT/tls" "$ROOT/logs" "$ROOT/tmp/body" "$ROOT/tmp/proxy" \
         "$ROOT/tmp/fcgi" "$ROOT/tmp/uwsgi" "$ROOT/tmp/scgi"
     chmod 700 "$ROOT/tls" "$ROOT/logs" "$ROOT/tmp"
-    if [ ! -s "$ROOT/tls/gateway.crt" ] || [ ! -s "$ROOT/tls/gateway.key" ]; then
+    if [ ! -e "$ROOT/tls/gateway.crt" ] && [ ! -e "$ROOT/tls/gateway.key" ]; then
         (
             umask 077
             openssl req -x509 -newkey rsa:2048 -nodes \
@@ -85,12 +103,14 @@ stage() {
                 -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
         ) || die "could not create the placeholder TLS certificate"
         chmod 600 "$ROOT/tls/gateway.key"
+    elif [ ! -s "$ROOT/tls/gateway.crt" ] || [ ! -s "$ROOT/tls/gateway.key" ]; then
+        die "incomplete certificate pair; inspect tls before starting"
     fi
 }
 
 patch_config() {
     local module root_esc module_esc
-    resolve_bin >/dev/null || die "nginx not found; install nginx and libnginx-mod-http-perl or set NGINX_BIN"
+    resolve_bin >/dev/null || die "nginx not found; install nginx and libnginx-mod-http-perl or use --nginx"
     module="$(resolve_module)" || die "ngx_http_perl_module.so not found; install libnginx-mod-http-perl"
     root_esc="$(sed_escape "$ROOT")"
     module_esc="$(sed_escape "$module")"
@@ -109,7 +129,7 @@ patch_config() {
 
 nginx_cmd() {
     local bin
-    bin="$(resolve_bin)" || die "nginx not found; install nginx and libnginx-mod-http-perl or set NGINX_BIN"
+    bin="$(resolve_bin)" || die "nginx not found; install nginx and libnginx-mod-http-perl or use --nginx"
     "$bin" -p "$ROOT/" -c "$ROOT/tmp/nginx.conf" "$@"
 }
 
@@ -118,12 +138,12 @@ nginx_cmd() {
 # private config.
 is_owned_master() {
     local pid="$1" uid cmd
-    [ -n "$pid" ] && [ -r "/proc/$pid/status" ] || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && [ -r "/proc/$pid/status" ] || return 1
     uid="$(awk '/^Uid:/{print $2; exit}' "/proc/$pid/status" 2>/dev/null || true)"
     [ "$uid" = "$(id -u)" ] || return 1
     cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
     case "$cmd" in
-        *"nginx: master process"*" -p $ROOT/ -c $ROOT/tmp/nginx.conf"*) return 0 ;;
+        "nginx: master process "*" -p $ROOT/ -c $ROOT/tmp/nginx.conf"|"nginx: master process "*" -p $ROOT/ -c $ROOT/tmp/nginx.conf "*) return 0 ;;
     esac
     return 1
 }
@@ -136,24 +156,25 @@ case "$ACTION" in
         nginx_cmd -t
         ;;
     start)
-        stage
-        patch_config
         if [ -s "$ROOT/tmp/nginx.pid" ]; then
-            pid="$(cat "$ROOT/tmp/nginx.pid")"
+            pid="$(<"$ROOT/tmp/nginx.pid")"
             if is_owned_master "$pid"; then
                 die "gateway already running as PID $pid"
             fi
-            rm -f -- "$ROOT/tmp/nginx.pid"
+            die "unverified existing pid file; inspect tmp/nginx.pid before starting"
         fi
+        stage
+        patch_config
+        nginx_cmd -t
         nginx_cmd
         echo "gateway listening on https://127.0.0.1:${LISTEN_PORT} (loopback only)"
         ;;
     stop)
         if [ -s "$ROOT/tmp/nginx.pid" ]; then
-            pid="$(cat "$ROOT/tmp/nginx.pid")"
+            pid="$(<"$ROOT/tmp/nginx.pid")"
             if is_owned_master "$pid"; then
-                nginx_cmd -s stop
-                echo "gateway stopped; the service is loopback-only again"
+                kill -QUIT "$pid"
+                echo "requested graceful gateway shutdown; verify exit before restarting"
             else
                 echo "gateway not running (ignoring stale pid file)"
             fi
@@ -169,6 +190,6 @@ case "$ACTION" in
             --ca-file "$ROOT/tls/gateway.crt"
         ;;
     *)
-        die "usage: $0 {check|start|stop|verify} (env: NANO_GATEWAY_PORT, NANO_GATEWAY_REDIRECT_PORT, NANO_UPSTREAM_PORT, NANO_STATE_DIR, NGINX_BIN)"
+        usage
         ;;
 esac
